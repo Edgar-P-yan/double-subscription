@@ -91,6 +91,11 @@ Requires the Go version in `go.mod`.
 make check test build
 ```
 
+`deploy/github-actions-test.yml` is an optional GitHub Actions workflow template.
+The provisioning GitHub token has no `workflow` scope, so it is intentionally not
+installed under `.github/workflows/`; tests are run locally before releases. To
+enable hosted CI, install that template using an account/token with workflow access.
+
 Offline conversion, useful for validating an authorized export without fetching or
 starting a VPN (input/output and exit file contain credentials):
 
