@@ -1,0 +1,150 @@
+package service
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"time"
+)
+
+const MaxInput = 8 << 20
+
+var blockedNetworks = func() []netip.Prefix {
+	var result []netip.Prefix
+	for _, cidr := range strings.Fields("0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4 2001::/23 2001:db8::/32 2002::/16 3fff::/20") {
+		result = append(result, netip.MustParsePrefix(cidr))
+	}
+	return result
+}()
+
+func publicIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+		return false
+	}
+	if ip.Is6() && !netip.MustParsePrefix("2000::/3").Contains(ip) {
+		return false
+	}
+	for _, network := range blockedNetworks {
+		if network.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+type resolver interface {
+	LookupNetIP(context.Context, string, string) ([]netip.Addr, error)
+}
+
+// Resolve and validate every answer, then dial the validated IP itself. There is
+// no second DNS lookup (DNS-rebinding/TOCTOU), and environment proxies are unused.
+func guardedDialer(r resolver) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil || port != "443" {
+			return nil, errors.New("upstream address not allowed")
+		}
+		ips, err := r.LookupNetIP(ctx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			return nil, errors.New("upstream DNS failed")
+		}
+		for _, ip := range ips {
+			if !publicIP(ip) {
+				return nil, errors.New("non-public upstream address blocked")
+			}
+		}
+		dialer := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+		for _, ip := range ips {
+			conn, e := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if e == nil {
+				return conn, nil
+			}
+		}
+		return nil, errors.New("upstream connection failed")
+	}
+}
+
+type fetched struct {
+	Body   []byte
+	Header http.Header
+}
+
+type fetcher struct {
+	client *http.Client
+	hosts  map[string]bool
+}
+
+func newFetcher(hosts []string) *fetcher {
+	f := &fetcher{hosts: map[string]bool{}}
+	for _, host := range hosts {
+		f.hosts[host] = true
+	}
+	f.client = &http.Client{
+		Transport: &http.Transport{
+			Proxy: nil, DialContext: guardedDialer(net.DefaultResolver),
+			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
+			ForceAttemptHTTP2: true, TLSHandshakeTimeout: 5 * time.Second,
+			ResponseHeaderTimeout: 12 * time.Second, MaxResponseHeaderBytes: 32 << 10,
+			MaxIdleConns: 16, MaxIdleConnsPerHost: 4, MaxConnsPerHost: 8,
+			IdleConnTimeout: 30 * time.Second,
+		},
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 4 || !f.allowedURL(req.URL) || req.URL.Hostname() != via[0].URL.Hostname() {
+				return errors.New("upstream redirect blocked")
+			}
+			return nil
+		},
+	}
+	return f
+}
+
+func (f *fetcher) allowedURL(u *url.URL) bool {
+	return u.Scheme == "https" && u.User == nil && u.Fragment == "" &&
+		(u.Port() == "" || u.Port() == "443") && f.hosts[strings.ToLower(u.Hostname())]
+}
+
+var deviceHeaders = []string{
+	"User-Agent", "X-Hwid", "X-Device-Os", "X-Ver-Os", "X-Device-Model", "X-Client-Version",
+}
+
+func (f *fetcher) Fetch(ctx context.Context, u *url.URL, headers http.Header) (fetched, error) {
+	if !f.allowedURL(u) {
+		return fetched{}, errors.New("upstream host is not allowed")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return fetched{}, errors.New("invalid upstream request")
+	}
+	for _, key := range deviceHeaders {
+		if value := headers.Get(key); value != "" {
+			req.Header.Set(key, value)
+		}
+	}
+	// No synthetic HWID, shared identity, or cookies. Happ's genuine device headers
+	// are used only for this request and never persisted or cached.
+	req.Header.Set("Accept", "application/json, text/plain;q=0.9")
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return fetched{}, errors.New("upstream request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fetched{}, errors.New("upstream refused the subscription request")
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxInput+1))
+	if err != nil {
+		return fetched{}, errors.New("upstream response could not be read")
+	}
+	if len(body) > MaxInput {
+		return fetched{}, errors.New("upstream subscription exceeds size limit")
+	}
+	return fetched{Body: body, Header: resp.Header.Clone()}, nil
+}

@@ -1,0 +1,288 @@
+package chain
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"net/netip"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+const testURI = "vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?security=tls&type=tcp&sni=relay.example#Example"
+
+func testProxy(tag string) Object {
+	return Object{"tag": tag, "protocol": "vless", "settings": Object{"vnext": []any{Object{
+		"address": "203.0.113.10", "port": 443, "users": []any{Object{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}}}}},
+		"streamSettings": Object{"network": "tcp", "security": "tls", "tlsSettings": Object{"serverName": "relay.example"}}}
+}
+
+func testConnection(balanced bool) Object {
+	c := Object{"remarks": "Synthetic", "dns": Object{"servers": []any{"fakedns", "1.1.1.1"}},
+		"fakedns":   []any{Object{"ipPool": "198.18.0.0/15", "poolSize": 1024}},
+		"inbounds":  []any{Object{"tag": "socks", "protocol": "socks", "port": 10808}},
+		"outbounds": []any{testProxy("proxy"), testProxy("proxy-2"), Object{"tag": "direct", "protocol": "freedom"}, Object{"tag": "block", "protocol": "blackhole"}},
+		"routing": Object{"domainStrategy": "AsIs", "rules": []any{
+			Object{"type": "field", "domain": []string{"full:direct.telegram.org"}, "outboundTag": "direct"},
+			Object{"type": "field", "domain": []string{"full:blocked.youtube.com"}, "outboundTag": "block"},
+			Object{"type": "field", "ip": []string{"91.108.4.1/32"}, "outboundTag": "direct"},
+			Object{"type": "field", "domain": []string{"full:forced.example"}, "outboundTag": "proxy-2"},
+			Object{"type": "field", "network": "tcp,udp", "balancerTag": "paid"}}}}
+	if balanced {
+		object(c["routing"])["balancers"] = []any{Object{"tag": "paid", "selector": []string{"proxy"}, "fallbackTag": "proxy", "strategy": Object{"type": "leastPing"}}}
+		c["burstObservatory"] = Object{"subjectSelector": []string{"proxy"}, "pingConfig": Object{"destination": "https://probe.example", "interval": "12h"}}
+	} else {
+		rules, _ := objects(object(c["routing"])["rules"])
+		delete(rules[len(rules)-1], "balancerTag")
+		rules[len(rules)-1]["outboundTag"] = "proxy"
+	}
+	return c
+}
+
+// Evaluate the actual generated classification rules through loopback stages.
+// DNS and geodata resolution belong to Xray and are tested using its validator.
+func testRoute(t *testing.T, config Object, domain, ip string, port string) string {
+	t.Helper()
+	c := clone(config)
+	rules, _ := objects(object(c["routing"])["rules"])
+	outbounds, _ := objects(c["outbounds"])
+	byTag := map[string]Object{}
+	for _, out := range outbounds {
+		byTag[text(out["tag"])] = out
+	}
+	inbound := "socks"
+	for depth := 0; depth < 20; depth++ {
+		selected := ""
+		for _, r := range rules {
+			if tags, _ := stringsOf(r["inboundTag"]); len(tags) > 0 && !contains(tags, inbound) {
+				continue
+			}
+			if r["port"] != nil && text(r["port"]) != port {
+				continue
+			}
+			if networks, _ := stringsOf(r["ip"]); len(networks) > 0 {
+				addr, e := netip.ParseAddr(ip)
+				matched := false
+				if e == nil {
+					for _, network := range networks {
+						p, e := netip.ParsePrefix(network)
+						if e != nil {
+							a, e := netip.ParseAddr(network)
+							if e == nil {
+								p = netip.PrefixFrom(a, a.BitLen())
+							}
+						}
+						matched = matched || p.Contains(addr)
+					}
+				}
+				if !matched {
+					continue
+				}
+			}
+			if patterns, _ := stringsOf(r["domain"]); len(patterns) > 0 {
+				matched := false
+				for _, p := range patterns {
+					kind, value, _ := strings.Cut(p, ":")
+					matched = matched || (kind == "domain" && (domain == value || strings.HasSuffix(domain, "."+value))) || (kind == "full" && domain == value)
+				}
+				if !matched {
+					continue
+				}
+			}
+			if bal := text(r["balancerTag"]); bal != "" {
+				return "balancer:" + bal
+			}
+			selected = text(r["outboundTag"])
+			break
+		}
+		if selected == "" {
+			selected = text(outbounds[0]["tag"])
+		}
+		out := byTag[selected]
+		if text(out["protocol"]) != "loopback" {
+			if strings.Contains(selected, "double_exit_") {
+				return "netherlands"
+			}
+			if text(out["protocol"]) == "dns" {
+				return "local-dns"
+			}
+			return selected
+		}
+		inbound = text(object(out["settings"])["inboundTag"])
+	}
+	t.Fatal("routing recursion")
+	return ""
+}
+
+func contains(values []string, s string) bool {
+	for _, v := range values {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+func TestComposeRoutes(t *testing.T) {
+	for _, balanced := range []bool{true, false} {
+		t.Run(map[bool]string{true: "balanced", false: "single"}[balanced], func(t *testing.T) {
+			source, exit := testConnection(balanced), testProxy("exit")
+			before, exitBefore := clone(source), clone(exit)
+			c, err := Compose(source, exit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(clone(source), before) || !reflect.DeepEqual(clone(exit), exitBefore) {
+				t.Fatal("mutated inputs")
+			}
+			paid := "proxy"
+			if balanced {
+				paid = "balancer:paid"
+			}
+			for _, tc := range []struct{ domain, ip, port, want string }{
+				{"www.youtube.com", "", "443", paid}, {"r1.googlevideo.com", "", "443", paid},
+				{"api.telegram.org", "", "443", paid}, {"t.me", "", "80", paid},
+				{"", "149.154.167.50", "5222", paid}, {"", "2001:b28:f23d::1", "443", paid},
+				{"", "91.108.4.1", "443", "direct"}, {"direct.telegram.org", "", "443", "direct"},
+				{"blocked.youtube.com", "", "443", "block"}, {"forced.example", "", "443", "netherlands"},
+				{"example.com", "", "443", "netherlands"}, {"nottelegram.org", "", "443", "netherlands"},
+				{"", "149.154.176.1", "443", "netherlands"}, {"", "240.1.1.1", "53", "local-dns"},
+			} {
+				if got := testRoute(t, c, tc.domain, tc.ip, tc.port); got != tc.want {
+					t.Errorf("%+v got %q", tc, got)
+				}
+			}
+			cc := clone(c)
+			for _, key := range []string{"dns", "fakedns", "inbounds", "burstObservatory"} {
+				if !reflect.DeepEqual(cc[key], before[key]) {
+					t.Errorf("changed %s", key)
+				}
+			}
+			if !reflect.DeepEqual(object(cc["routing"])["balancers"], object(before["routing"])["balancers"]) {
+				t.Fatal("changed balancers")
+			}
+			orig, _ := objects(before["outbounds"])
+			outs, _ := objects(cc["outbounds"])
+			if !reflect.DeepEqual(outs[:len(orig)], orig) {
+				t.Fatal("changed outbound order/settings")
+			}
+			for _, out := range outs[len(orig):] {
+				if strings.HasPrefix(text(out["tag"]), "proxy") {
+					t.Fatal("generated outbound included in provider selector")
+				}
+			}
+		})
+	}
+}
+
+func TestFallbacksAndSeparatePaidTargets(t *testing.T) {
+	source := testConnection(true)
+	balancers, _ := objects(object(source["routing"])["balancers"])
+	delete(balancers[0], "fallbackTag")
+	c, err := Compose(source, testProxy("exit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outs, _ := objects(c["outbounds"])
+	if text(outs[0]["tag"]) != "proxy" {
+		t.Fatal("implicit fallback changed")
+	}
+	dialers := map[string]bool{}
+	for _, out := range outs {
+		dialers[text(object(object(out["streamSettings"])["sockopt"])["dialerProxy"])] = true
+	}
+	if !dialers["proxy"] || !dialers["proxy-2"] {
+		t.Fatal("original target dialers not preserved")
+	}
+	if _, err := Compose(c, testProxy("exit")); err == nil {
+		t.Fatal("accepted recursive transformation")
+	}
+}
+
+func TestUnsafeRoutingRejected(t *testing.T) {
+	for _, change := range []func(Object){
+		func(c Object) { object(c["routing"])["script"] = "private-script" },
+		func(c Object) { bs, _ := objects(object(c["routing"])["balancers"]); bs[0]["selector"] = []any{""} },
+		func(c Object) { bs, _ := objects(object(c["routing"])["balancers"]); bs[0]["fallbackTag"] = "direct" },
+		func(c Object) {
+			bs, _ := objects(object(c["routing"])["balancers"])
+			bs[0]["selector"] = []any{"proxy", "direct"}
+		},
+		func(c Object) { rs, _ := objects(object(c["routing"])["rules"]); rs[0]["balancerTag"] = "paid" },
+	} {
+		c := clone(testConnection(true))
+		change(c)
+		if _, err := Compose(c, testProxy("exit")); err == nil {
+			t.Fatal("accepted unsafe routing")
+		}
+	}
+}
+
+func TestParseAndTransformEveryConnection(t *testing.T) {
+	array, _ := json.Marshal([]Object{testConnection(true), testConnection(false)})
+	for _, input := range [][]byte{[]byte(testURI + "\n" + testURI), []byte(base64.StdEncoding.EncodeToString([]byte(testURI + "\n" + testURI))), array} {
+		out, count, err := Transform(input, testProxy("exit"), false)
+		if err != nil || count != 2 {
+			t.Fatalf("count=%d err=%v", count, err)
+		}
+		var configs []Object
+		if json.Unmarshal(out, &configs) != nil || len(configs) != 2 {
+			t.Fatal("not a subscription array")
+		}
+		for _, c := range configs {
+			if testRoute(t, c, "api.telegram.org", "", "443") == "netherlands" {
+				t.Fatal("Telegram chained")
+			}
+			if testRoute(t, c, "example.com", "", "443") != "netherlands" {
+				t.Fatal("missing chain")
+			}
+		}
+	}
+}
+
+func TestParseErrorsAreAtomicAndSecretFree(t *testing.T) {
+	for _, input := range []string{
+		testURI + "\ntrojan://PRIVATE-TOKEN@bad.example:443", "{PRIVATE-TOKEN", "[]",
+		strings.Replace(testURI, "203.0.113.10", "0.0.0.0", 1),
+		strings.Replace(testURI, "#Example", "&unknown=PRIVATE-TOKEN#Example", 1),
+		strings.Replace(testURI, "#Example", "&type=ws#Example", 1),
+	} {
+		out, count, err := Transform([]byte(input), testProxy("exit"), false)
+		if err == nil || out != nil || count != 0 {
+			t.Fatal("partial or accepted invalid subscription")
+		}
+		if strings.Contains(err.Error(), "PRIVATE-TOKEN") {
+			t.Fatal("error leaked credential")
+		}
+	}
+	if _, _, err := Transform([]byte(testURI), testProxy("exit"), true); err == nil {
+		t.Fatal("discarded separate routing metadata")
+	}
+}
+
+func TestValidateExit(t *testing.T) {
+	for _, v := range []any{testProxy("exit"), Object{"outbounds": []any{testProxy("exit"), Object{"tag": "direct", "protocol": "freedom"}}}} {
+		data, _ := json.Marshal(v)
+		if _, err := ValidateExit(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exit := testProxy("exit")
+	object(exit["streamSettings"])["sockopt"] = Object{"dialerProxy": "proxy"}
+	data, _ := json.Marshal(exit)
+	if _, err := ValidateExit(data); err == nil {
+		t.Fatal("accepted already chained exit")
+	}
+}
+
+func FuzzParseNeverPanics(f *testing.F) {
+	for _, seed := range []string{testURI, "{}", "[]", "not-base64", "vless://x@[::]:443"} {
+		f.Add([]byte(seed))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 65536 {
+			t.Skip()
+		}
+		_, _, _ = Parse(data)
+	})
+}

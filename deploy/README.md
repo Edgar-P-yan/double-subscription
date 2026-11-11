@@ -1,0 +1,98 @@
+# Operations
+
+## Initial deployment
+
+Use a dedicated, inspected Ubuntu 24.04 x86-64 host with no existing applications
+on 80/443. Do not run these instructions over an unrelated VPN/server installation.
+The initial host and DNS records are tracked in the owner's private infrastructure
+inventory, not hardcoded into this repository.
+
+1. Test actual data delivery from Russian networks, not only TCP connection success.
+   Check SSH before deployment and HTTPS `/healthz` after certificate issuance.
+2. Point **only** `double.freemerightnow.com` at the selected host. Keep a DNS
+   before-state snapshot. Publish AAAA only after verifying IPv6 end-to-end.
+3. Install Ubuntu `nginx`, `certbot`, `curl` and CA certificates. Create
+   `/var/www/double-acme`. Install `nginx-bootstrap.conf` under
+   `/etc/nginx/sites-available/double`, enable it, test Nginx and reload.
+   Keep all access/error request logging disabled for this vhost.
+4. Issue a certificate using Certbot HTTP-01 webroot for that hostname. Replace
+   the bootstrap vhost with `nginx.conf`, test and reload. The template uses
+   Ubuntu 24.04 / Nginx 1.24-compatible HTTP/2 syntax.
+5. Store the **unchained Netherlands Direct** VLESS outbound in
+   `/etc/double/netherlands.json`, root-owned mode 0600, parent directory 0700.
+   It is not an existing chained, Latvia, Timeweb, or YouTube-only profile.
+6. Copy `service.example.json` to `/etc/double/service.json`, also 0600. Add the
+   exact paid subscription hostname and the source URL digest. Compute that digest
+   without putting the bearer URL into shell history or process arguments:
+
+   ```sh
+   bin/double -hash-source < private/subscription-url.txt
+   ```
+
+   Both full `https://...` and omitted-scheme links canonicalize to the same digest.
+   Existing path escapes, query ordering and values remain significant.
+7. Install `double.service` in `/etc/systemd/system/`, run `systemctl daemon-reload`
+   and `systemctl enable double`. The release script installs/starts the binary:
+
+   ```sh
+   bash deploy/release.sh root@server release-name
+   ```
+
+8. Ensure `certbot.timer` is enabled and install a deploy hook that runs
+   `nginx -t` followed by `systemctl reload nginx`. Validate renewal configuration
+   with `certbot renew --dry-run` (staging CA) after the live issuance.
+9. Check HTTPS health, unknown-node/unauthorized-source errors, absence of bearer
+   paths in logs, external inaccessibility of 8090, and raw URL integrity through
+   Nginx. Then add the real converter URL to **the existing authorized Happ device**,
+   with Send HWID enabled. Verify the actual number of converted connections and
+   both exits on that device; do not fabricate device identities for testing.
+
+The process is `DynamicUser`, loopback-only, read-only filesystem, no capabilities,
+bounded memory/tasks/FDs. No Docker, Go compiler, registrar API key, provider
+password, Python runtime dependency, or traffic-forwarding service is needed on it.
+
+## Updating credentials / sources
+
+Back up only the current private configuration into a root-only timestamped
+directory. Update the relevant source digests or exit file. Run:
+
+```sh
+/opt/double/current/double -check -config /etc/double/service.json -exit /etc/double/netherlands.json
+systemctl restart double
+curl --fail --silent http://127.0.0.1:8090/healthz
+```
+
+systemd snapshots credentials at process start; a restart is required. Keep the
+old files for narrow rollback, and do not restore an unrelated server/panel backup.
+Changing the exit credential requires clients to refresh the transformed subscription.
+
+## Release / rollback
+
+`release.sh` retains binaries in `/opt/double/releases/<release>` and changes only
+`/opt/double/current`. A failed health check restores the previous binary when one
+exists. Do not reuse a release name for different code. The script does not update
+private credentials, Nginx or the unit file during ordinary binary releases.
+
+To roll back, repoint `current` to the known previous release and restart `double`.
+If a configuration change accompanied it, restore **only** that before-state.
+For initial-install rollback: stop/disable `double`, disable this Nginx vhost and
+remove only the newly added `double` DNS record. Do not change master/Timeweb/VPN
+services or restore old whole-host snapshots. Retain recovery material privately.
+
+## Troubleshooting
+
+- `/healthz` is only liveness, not a subscription/paid-path test.
+- Over SSH, `curl http://127.0.0.1:8090/internal/status` reports aggregate refresh
+  counts, last successful connection count and timestamp, never tokens or HWIDs.
+  Nginx blocks this route externally. Counters reset on a process restart.
+- 403: the source URL or host is not allowlisted. Check the exact URL digest locally;
+  never paste the URL into logs, a ticket or an online hash/converter website.
+- 422 + HWID message: the provider returned a placeholder. Enable HWID in Happ on
+  the already-authorized device. A generic curl cannot prove full compatibility.
+- Other 422: unsupported/ambiguous source data; no partial output is returned.
+  Use an authorized full Xray JSON export or add a tested parser for the format.
+- 502: origin fetch failed/refused. Check provider access and public DNS from the
+  converter host. Transport diagnostics are deliberately suppressed in public errors.
+- 429/503: wait, then refresh again. No per-device response cache exists.
+- Never enable Nginx/debug access logs to investigate a bearer URL. Reproduce with
+  synthetic fixture inputs and report only status/count/timing, not contents.
