@@ -157,6 +157,7 @@ func (h *Handler) fail(w http.ResponseWriter, status int, message string) {
 var metadataHeaders = []string{
 	"Subscription-Userinfo", "Subscription-Refill-Date", "Profile-Title", "Profile-Update-Interval",
 	"Support-Url", "Profile-Web-Page-Url", "Announce", "Routing", "X-Hwid-Active", "X-Hwid-Not-Supported", "X-Hwid-Limit",
+	"Subscription-Always-Hwid-Enable",
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

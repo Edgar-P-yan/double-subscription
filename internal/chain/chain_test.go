@@ -275,6 +275,86 @@ func TestValidateExit(t *testing.T) {
 	}
 }
 
+func TestVLESSTransports(t *testing.T) {
+	for _, tc := range []struct{ query, network, settings string }{
+		{"type=ws&security=tls&host=front.example&path=%2Fsocket&alpn=h2%2Chttp%2F1.1&fp=chrome&allowInsecure=0", "ws", "wsSettings"},
+		{"type=httpupgrade&security=tls&host=front.example&path=%2Fupgrade", "httpupgrade", "httpupgradeSettings"},
+		{"type=grpc&security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sni=cover.example&serviceName=rpc&mode=multi&authority=front.example&flow=xtls-rprx-vision", "grpc", "grpcSettings"},
+		{"type=xhttp&security=tls&path=%2Fstream&host=front.example&mode=auto", "xhttp", "xhttpSettings"},
+		{"type=tcp&security=none&headerType=http&host=front.example&path=%2Findex", "tcp", "tcpSettings"},
+		{"type=raw&security=none&packetEncoding=xudp", "raw", ""},
+	} {
+		uri := strings.Split(testURI, "?")[0] + "?" + tc.query + "#%F0%9F%87%B3%F0%9F%87%B1%20Example"
+		c, err := parseVLESS(uri)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.network, err)
+		}
+		outs, _ := objects(c["outbounds"])
+		stream := object(outs[0]["streamSettings"])
+		if text(stream["network"]) != tc.network || (tc.settings != "" && object(stream[tc.settings]) == nil) {
+			t.Fatalf("lost %s settings", tc.network)
+		}
+		if text(c["remarks"]) != "🇳🇱 Example" {
+			t.Fatal("lost Unicode name")
+		}
+	}
+}
+
+func TestOriginalRuleConditionsAndSelectors(t *testing.T) {
+	c := clone(testConnection(true))
+	rules, _ := objects(object(c["routing"])["rules"])
+	rules[3]["user"] = []any{"owner"}
+	rules[3]["port"] = "443"
+	rules[3]["inboundTag"] = []any{"socks"}
+	rules[3]["ruleTag"] = "provider-rule"
+	bs, _ := objects(object(c["routing"])["balancers"])
+	object(c["routing"])["balancers"] = append(list(bs), Object{"tag": "other", "selector": []any{"_"}})
+	before := clone(c)
+	out, err := Compose(c, testProxy("exit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterRules, _ := objects(object(out["routing"])["rules"])
+	var originalRules []Object
+	for _, r := range afterRules {
+		if !strings.Contains(text(r["ruleTag"]), "double_") {
+			originalRules = append(originalRules, clone(r))
+		}
+	}
+	beforeRules, _ := objects(object(before["routing"])["rules"])
+	if len(originalRules) != len(beforeRules) {
+		t.Fatal("lost source rules")
+	}
+	for i, r := range beforeRules {
+		r = clone(r)
+		delete(r, "outboundTag")
+		delete(r, "balancerTag")
+		a := originalRules[i]
+		delete(a, "outboundTag")
+		delete(a, "balancerTag")
+		if !reflect.DeepEqual(a, r) {
+			t.Fatal("original rule conditions/order changed")
+		}
+	}
+	outs, _ := objects(out["outbounds"])
+	for _, o := range outs[len(before["outbounds"].([]any)):] {
+		if strings.HasPrefix(text(o["tag"]), "_") {
+			t.Fatal("generated tag matches provider selector")
+		}
+	}
+}
+
+func TestSubscriptionSizeAndSingleJSON(t *testing.T) {
+	data, _ := json.Marshal(testConnection(true))
+	output, count, err := Transform(data, testProxy("exit"), false)
+	if err != nil || count != 1 || output[0] != '[' {
+		t.Fatal("single JSON did not become an array")
+	}
+	if _, _, err := Transform([]byte(strings.Repeat(testURI+"\n", MaxConnections+1)), testProxy("exit"), false); err == nil {
+		t.Fatal("accepted too many connections")
+	}
+}
+
 func FuzzParseNeverPanics(f *testing.F) {
 	for _, seed := range []string{testURI, "{}", "[]", "not-base64", "vless://x@[::]:443"} {
 		f.Add([]byte(seed))
