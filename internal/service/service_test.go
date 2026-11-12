@@ -2,9 +2,7 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -22,15 +20,6 @@ import (
 
 const sourceURL = "https://provider.example/private/%2Ftoken?name=a%2Bb&x=1&x=2"
 const vless = "vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?security=tls&sni=relay.example#Example"
-
-func configFor(t *testing.T) Config {
-	t.Helper()
-	_, u, err := ParseSource("/netherlands/" + sourceURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return Config{Listen: "127.0.0.1:8090", AllowedHosts: []string{"provider.example"}, AllowedSourceSHA256: []string{SourceHash(u)}}
-}
 
 func testExits() map[string]chain.Exit {
 	return map[string]chain.Exit{"netherlands": {Outbound: chain.Object{"tag": "exit", "protocol": "vless", "settings": chain.Object{}}, Name: "Netherlands REALITY"}}
@@ -57,7 +46,7 @@ func TestRawURLRoundTrip(t *testing.T) {
 }
 
 func TestHandlerFullSubscriptionAndPrivacy(t *testing.T) {
-	h := New(configFor(t), testExits())
+	h := New(testExits())
 	called := false
 	h.fetch = fetchFunc(func(ctx context.Context, u *url.URL, header http.Header) (fetched, error) {
 		called = true
@@ -98,7 +87,7 @@ func TestHandlerFullSubscriptionAndPrivacy(t *testing.T) {
 }
 
 func TestRejectBeforeFetchAndSanitizeErrors(t *testing.T) {
-	h := New(configFor(t), testExits())
+	h := New(testExits())
 	h.fetch = fetchFunc(func(context.Context, *url.URL, http.Header) (fetched, error) {
 		t.Fatal("unexpected upstream fetch")
 		return fetched{}, nil
@@ -106,7 +95,7 @@ func TestRejectBeforeFetchAndSanitizeErrors(t *testing.T) {
 	for _, tc := range []struct {
 		method, path string
 		status       int
-	}{{"GET", "/healthz", 404}, {"POST", "/netherlands/" + sourceURL, 405}, {"GET", "/other/" + sourceURL, 404}, {"GET", "/netherlands/https://provider.example/OTHER-PRIVATE", 403}, {"GET", "/netherlands/https://127.0.0.1/private", 403}} {
+	}{{"GET", "/healthz", 404}, {"POST", "/netherlands/" + sourceURL, 405}, {"GET", "/other/" + sourceURL, 404}, {"GET", "/netherlands/http://provider.example/OTHER-PRIVATE", 404}, {"GET", "/netherlands/https://127.0.0.1/private", 502}} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
 		if w.Code != tc.status {
@@ -116,7 +105,7 @@ func TestRejectBeforeFetchAndSanitizeErrors(t *testing.T) {
 			t.Fatal("error leaked source URL")
 		}
 	}
-	h = New(configFor(t), testExits())
+	h = New(testExits())
 	h.fetch = fetchFunc(func(context.Context, *url.URL, http.Header) (fetched, error) {
 		return fetched{}, errors.New("failed SECRET URL and HWID")
 	})
@@ -128,7 +117,7 @@ func TestRejectBeforeFetchAndSanitizeErrors(t *testing.T) {
 }
 
 func TestNoDeviceCacheAndFailWholeSubscription(t *testing.T) {
-	h := New(configFor(t), testExits())
+	h := New(testExits())
 	var ids []string
 	h.fetch = fetchFunc(func(_ context.Context, _ *url.URL, header http.Header) (fetched, error) {
 		ids = append(ids, header.Get("X-Hwid"))
@@ -184,7 +173,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestFetcherHeaderAllowlistAndNoProxy(t *testing.T) {
-	f := newFetcher([]string{"provider.example"})
+	f := newFetcher()
 	transport := f.client.Transport.(*http.Transport)
 	if transport.Proxy != nil {
 		t.Fatal("inherits environment proxies")
@@ -203,9 +192,9 @@ func TestFetcherHeaderAllowlistAndNoProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, raw := range []string{"http://provider.example/sub", "https://other.example/sub", "https://provider.example:8443/sub"} {
+	for _, raw := range []string{"http://provider.example/sub", "https://127.0.0.1/sub", "https://provider.example:8443/sub"} {
 		u, _ := url.Parse(raw)
-		if f.allowedURL(u) {
+		if allowedURL(u) {
 			t.Fatal("allowed untrusted origin")
 		}
 	}
@@ -217,7 +206,7 @@ func TestFetcherHeaderAllowlistAndNoProxy(t *testing.T) {
 }
 
 func TestConcurrencyAndRateLimits(t *testing.T) {
-	h := New(configFor(t), testExits())
+	h := New(testExits())
 	start, release := make(chan struct{}, 4), make(chan struct{})
 	h.fetch = fetchFunc(func(context.Context, *url.URL, http.Header) (fetched, error) {
 		start <- struct{}{}
@@ -240,7 +229,7 @@ func TestConcurrencyAndRateLimits(t *testing.T) {
 	}
 	close(release)
 	wg.Wait()
-	h = New(configFor(t), testExits())
+	h = New(testExits())
 	for i := 0; i < 10; i++ {
 		if !h.allowRate() {
 			t.Fatal("unexpected rate limit")
@@ -252,25 +241,26 @@ func TestConcurrencyAndRateLimits(t *testing.T) {
 }
 
 func TestReadConfig(t *testing.T) {
-	c := configFor(t)
+	c := Config{Listen: "127.0.0.1:8090"}
 	data, _ := json.Marshal(c)
 	if _, err := ReadConfig(strings.NewReader(string(data))); err != nil {
 		t.Fatal(err)
 	}
-	for _, raw := range []string{`{}`, `{"listen":"0.0.0.0:8090"}`, string(data) + `{}`, strings.Replace(string(data), "127.0.0.1", "0.0.0.0", 1)} {
+	for _, raw := range []string{`{"unknown_setting":true}`, `{"listen":"0.0.0.0:8090"}`, string(data) + `{}`, strings.Replace(string(data), "127.0.0.1", "0.0.0.0", 1)} {
 		if _, err := ReadConfig(strings.NewReader(raw)); err == nil {
 			t.Fatal("accepted unsafe config")
 		}
 	}
-	_, u, _ := ParseSource("/netherlands/" + sourceURL)
-	sum := sha256.Sum256([]byte(sourceURL))
-	if SourceHash(u) != hex.EncodeToString(sum[:]) {
-		t.Fatal("unexpected URL normalization")
+	for _, raw := range []string{`{}`, `{"allowed_hosts":["old-provider.example"],"allowed_source_sha256":["obsolete-digest"]}`} {
+		got, err := ReadConfig(strings.NewReader(raw))
+		if err != nil || got.Listen != "127.0.0.1:8090" {
+			t.Fatal("configuration still requires subscription authorization")
+		}
 	}
 }
 
 func TestInternalStatusIsLocalOnly(t *testing.T) {
-	h := New(configFor(t), testExits())
+	h := New(testExits())
 	for _, tc := range []struct {
 		remote string
 		status int
@@ -292,7 +282,7 @@ func TestAllExitRoutesAndSubscriptionTitles(t *testing.T) {
 	}
 	for node, exit := range exits {
 		for _, original := range []string{"AllVPN", "base64:" + base64.StdEncoding.EncodeToString([]byte("Моя подписка")), ""} {
-			h := New(configFor(t), exits)
+			h := New(exits)
 			h.fetch = fetchFunc(func(_ context.Context, u *url.URL, header http.Header) (fetched, error) {
 				if u.String() != sourceURL {
 					t.Fatal("route changed source query/escaping")
@@ -326,14 +316,14 @@ func TestAllExitRoutesAndSubscriptionTitles(t *testing.T) {
 			}
 		}
 		_, u, err := ParseSource("/" + node + "/" + strings.TrimPrefix(sourceURL, "https://"))
-		if err != nil || SourceHash(u) != configFor(t).AllowedSourceSHA256[0] {
-			t.Fatal("different source hash for exit alias")
+		if err != nil || u.String() != sourceURL {
+			t.Fatal("different source URL for exit alias")
 		}
 	}
 }
 
 func TestUnrecognizedPathsDiscloseNoRoutes(t *testing.T) {
-	h := New(configFor(t), testExits())
+	h := New(testExits())
 	h.fetch = fetchFunc(func(context.Context, *url.URL, http.Header) (fetched, error) {
 		t.Fatal("unexpected fetch")
 		return fetched{}, nil
@@ -352,7 +342,7 @@ func TestHealthIsLocalOnly(t *testing.T) {
 		remote string
 		status int
 	}{{"127.0.0.1:12345", 200}, {"[::1]:12345", 200}, {"192.0.2.1:12345", 404}} {
-		h := New(configFor(t), testExits())
+		h := New(testExits())
 		r := httptest.NewRequest("GET", "/healthz", nil)
 		r.RemoteAddr = tc.remote
 		w := httptest.NewRecorder()
@@ -360,6 +350,34 @@ func TestHealthIsLocalOnly(t *testing.T) {
 		if w.Code != tc.status {
 			t.Fatal("health route exposed externally")
 		}
+	}
+}
+
+func TestUnlistedSubscriptionCanBeConverted(t *testing.T) {
+	h := New(testExits())
+	fetchedNewSource := false
+	h.fetch = fetchFunc(func(_ context.Context, u *url.URL, _ http.Header) (fetched, error) {
+		fetchedNewSource = u.Hostname() == "new-provider.example" && u.Path == "/different-subscription"
+		return fetched{Body: []byte(vless), Header: http.Header{}}, nil
+	})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/netherlands/new-provider.example/different-subscription", nil))
+	if w.Code != http.StatusOK || !fetchedNewSource {
+		t.Fatalf("new public subscription denied: status=%d fetch_called=%v", w.Code, fetchedNewSource)
+	}
+}
+
+func TestFetcherAcceptsUnlistedPublicOrigin(t *testing.T) {
+	f := newFetcher()
+	called := false
+	f.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		called = r.URL.Hostname() == "new-provider.example"
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(vless))}, nil
+	})
+	u, _ := url.Parse("https://new-provider.example/different-subscription")
+	_, err := f.Fetch(context.Background(), u, http.Header{})
+	if err != nil || !called {
+		t.Fatalf("unlisted public origin denied: fetch_called=%v err=%v", called, err)
 	}
 }
 

@@ -24,28 +24,12 @@ func main() {
 	socksPath := flag.String("exit-socks", "", "optional private Netherlands SOCKS outbound")
 	timewebPath := flag.String("exit-timeweb-socks", "", "optional private Timeweb SOCKS outbound")
 	node := flag.String("node", "netherlands", "exit to use for offline -transform")
-	hashSource := flag.Bool("hash-source", false, "read one subscription URL from stdin and print its allowlist digest")
 	transform := flag.Bool("transform", false, "transform stdin to a JSON subscription on stdout, without network access")
 	check := flag.Bool("check", false, "validate configuration and exit without listening")
 	showVersion := flag.Bool("version", false, "print build version")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(version)
-		return
-	}
-	if *hashSource {
-		b, err := io.ReadAll(io.LimitReader(os.Stdin, 16385))
-		if err != nil {
-			log.Fatal("could not read subscription URL")
-		}
-		for len(b) > 0 && (b[len(b)-1] == '\n' || b[len(b)-1] == '\r') {
-			b = b[:len(b)-1]
-		}
-		_, u, err := service.ParseSource("/netherlands/" + string(b))
-		if err != nil {
-			log.Fatal("invalid subscription URL")
-		}
-		fmt.Println(service.SourceHash(u))
 		return
 	}
 	exits := make(map[string]chain.Exit)
@@ -102,7 +86,7 @@ func main() {
 		fmt.Println("configuration valid")
 		return
 	}
-	handler := service.New(config, exits)
+	handler := service.New(exits)
 	server := &http.Server{Addr: config.Listen, Handler: handler,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second,
 		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,

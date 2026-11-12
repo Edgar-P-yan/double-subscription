@@ -34,15 +34,10 @@ inventory, not hardcoded into this repository.
    strong authentication remains mandatory. Keep the existing independent account
    credentials in the private outbound file, not the separate Amnezia account.
 6. Copy `service.example.json` to `/etc/double/service.json`, also 0600. Add the
-   exact paid subscription hostname and the source URL digest. Compute that digest
-   without putting the bearer URL into shell history or process arguments:
-
-   ```sh
-   bin/double -hash-source < private/subscription-url.txt
-   ```
-
-   Both full `https://...` and omitted-scheme links canonicalize to the same digest.
-   Existing path escapes, query ordering and values remain significant.
+   loopback listen address only. There is no subscription authorization or host/
+   source registration: any supported public HTTPS subscription is accepted.
+   Anyone knowing a route can consequently obtain the selected exit credential.
+   Legacy allowlist fields are tolerated but ignored; remove them during upgrades.
 7. Install `double.service` in `/etc/systemd/system/`, run `systemctl daemon-reload`
    and `systemctl enable double`. The release script installs/starts the binary:
 
@@ -53,7 +48,7 @@ inventory, not hardcoded into this repository.
 8. Ensure `certbot.timer` is enabled and install a deploy hook that runs
    `nginx -t` followed by `systemctl reload nginx`. Validate renewal configuration
    with `certbot renew --dry-run` (staging CA) after the live issuance.
-9. Check public root/health/unknown-node 404 responses and unauthorized-source 403,
+9. Check public root/health/unknown-node 404 responses,
    loopback health, absence of bearer
    paths in logs, external inaccessibility of 8090, and raw URL integrity through
    Nginx. Then add the real converter URL to **the existing authorized Happ device**,
@@ -64,10 +59,11 @@ The process is `DynamicUser`, loopback-only, read-only filesystem, no capabiliti
 bounded memory/tasks/FDs. No Docker, Go compiler, registrar API key, provider
 password, Python runtime dependency, or traffic-forwarding service is needed on it.
 
-## Updating credentials / sources
+## Updating exit credentials
 
 Back up only the current private configuration into a root-only timestamped
-directory. Update the relevant source digests or exit file. Run:
+directory. Update the relevant private exit file. There are no source digests or
+host allowlists to maintain. Run:
 
 ```sh
 /opt/double/current/double -check -config /etc/double/service.json \
@@ -110,8 +106,8 @@ services or restore old whole-host snapshots. Retain recovery material privately
 - 404: wrong/unconfigured selector, missing source, or a deliberately private path.
   Public errors give no route examples. Available selectors are documented privately
   in this repository, not on the home page.
-- 403: the source URL or host is not allowlisted. Check the exact URL digest locally;
-  never paste the URL into logs, a ticket or an online hash/converter website.
+- The converter no longer returns source-authorization 403s; neither the host nor
+  the full source URL must be registered. Keep bearer URLs out of logs/tickets.
 - 422 + HWID message: the provider returned a placeholder. Enable HWID in Happ on
   the already-authorized device. A generic curl cannot prove full compatibility.
 - Other 422: unsupported/ambiguous source data; no partial output is returned.

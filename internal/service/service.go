@@ -4,10 +4,7 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,42 +20,34 @@ import (
 )
 
 type Config struct {
-	Listen              string   `json:"listen"`
-	AllowedHosts        []string `json:"allowed_hosts"`
-	AllowedSourceSHA256 []string `json:"allowed_source_sha256"`
+	Listen string `json:"listen"`
 }
 
 func ReadConfig(r io.Reader) (Config, error) {
 	var c Config
+	// Accept old allowlist fields only for upgrade compatibility. They are ignored:
+	// subscription authorization was explicitly removed by the operator.
+	var document struct {
+		Listen        string          `json:"listen"`
+		LegacyHosts   json.RawMessage `json:"allowed_hosts"`
+		LegacySources json.RawMessage `json:"allowed_source_sha256"`
+	}
 	d := json.NewDecoder(io.LimitReader(r, 65537))
 	d.DisallowUnknownFields()
-	if d.Decode(&c) != nil {
+	if d.Decode(&document) != nil {
 		return c, errors.New("invalid service configuration")
 	}
 	var extra any
 	if d.Decode(&extra) != io.EOF {
 		return c, errors.New("trailing service configuration")
 	}
+	c.Listen = document.Listen
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:8090"
 	}
 	host, _, err := net.SplitHostPort(c.Listen)
 	if err != nil || (host != "127.0.0.1" && host != "::1") {
 		return c, errors.New("service must listen on loopback behind TLS")
-	}
-	if len(c.AllowedHosts) == 0 || len(c.AllowedSourceSHA256) == 0 {
-		return c, errors.New("host and subscription allowlists are required")
-	}
-	for _, host := range c.AllowedHosts {
-		if host == "" || strings.ContainsAny(host, "/:@?# \\%") || host != strings.ToLower(host) {
-			return c, errors.New("invalid allowed host")
-		}
-	}
-	for _, value := range c.AllowedSourceSHA256 {
-		b, err := hex.DecodeString(value)
-		if err != nil || len(b) != sha256.Size {
-			return c, errors.New("invalid subscription URL digest")
-		}
 	}
 	return c, nil
 }
@@ -91,19 +80,11 @@ func ParseSource(requestURI string) (string, *url.URL, error) {
 	return node, u, nil
 }
 
-// SourceHash hashes the canonical URL used for allowlisting; it is not an access
-// token and does not replace protecting the bearer subscription URL itself.
-func SourceHash(u *url.URL) string {
-	sum := sha256.Sum256([]byte(u.String()))
-	return hex.EncodeToString(sum[:])
-}
-
 type sourceFetcher interface {
 	Fetch(context.Context, *url.URL, http.Header) (fetched, error)
 }
 
 type Handler struct {
-	config          Config
 	exits           map[string]chain.Exit
 	fetch           sourceFetcher
 	slots           chan struct{}
@@ -116,8 +97,8 @@ type Handler struct {
 	lastSuccessUnix atomic.Int64
 }
 
-func New(c Config, exits map[string]chain.Exit) *Handler {
-	return &Handler{config: c, exits: exits, fetch: newFetcher(c.AllowedHosts), slots: make(chan struct{}, 4), tokens: 10, last: time.Now()}
+func New(exits map[string]chain.Exit) *Handler {
+	return &Handler{exits: exits, fetch: newFetcher(), slots: make(chan struct{}, 4), tokens: 10, last: time.Now()}
 }
 
 func validNode(node string) bool {
@@ -140,19 +121,6 @@ func subscriptionTitle(original string, exit chain.Exit) string {
 		original = "Subscription"
 	}
 	return "base64:" + base64.StdEncoding.EncodeToString([]byte(original+" + "+exit.Description()))
-}
-
-func (h *Handler) allowSource(u *url.URL) bool {
-	hostAllowed := false
-	for _, host := range h.config.AllowedHosts {
-		hostAllowed = hostAllowed || u.Hostname() == host
-	}
-	actual := SourceHash(u)
-	matched := 0
-	for _, expected := range h.config.AllowedSourceSHA256 {
-		matched |= subtle.ConstantTimeCompare([]byte(actual), []byte(expected))
-	}
-	return hostAllowed && matched == 1
 }
 
 func (h *Handler) allowRate() bool {
@@ -241,8 +209,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, 404, "not found")
 		return
 	}
-	if !h.allowSource(source) {
-		h.fail(w, 403, "forbidden")
+	if !allowedURL(source) {
+		h.fail(w, 502, "could not fetch the upstream subscription")
 		return
 	}
 	select {

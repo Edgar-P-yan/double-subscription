@@ -78,14 +78,10 @@ type fetched struct {
 
 type fetcher struct {
 	client *http.Client
-	hosts  map[string]bool
 }
 
-func newFetcher(hosts []string) *fetcher {
-	f := &fetcher{hosts: map[string]bool{}}
-	for _, host := range hosts {
-		f.hosts[host] = true
-	}
+func newFetcher() *fetcher {
+	f := &fetcher{}
 	f.client = &http.Client{
 		Transport: &http.Transport{
 			Proxy: nil, DialContext: guardedDialer(net.DefaultResolver),
@@ -97,7 +93,7 @@ func newFetcher(hosts []string) *fetcher {
 		},
 		Timeout: 20 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 4 || !f.allowedURL(req.URL) || req.URL.Hostname() != via[0].URL.Hostname() {
+			if len(via) >= 4 || !allowedURL(req.URL) || !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
 				return errors.New("upstream redirect blocked")
 			}
 			return nil
@@ -106,9 +102,16 @@ func newFetcher(hosts []string) *fetcher {
 	return f
 }
 
-func (f *fetcher) allowedURL(u *url.URL) bool {
-	return u.Scheme == "https" && u.User == nil && u.Fragment == "" &&
-		(u.Port() == "" || u.Port() == "443") && f.hosts[strings.ToLower(u.Hostname())]
+func allowedURL(u *url.URL) bool {
+	if u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || (u.Port() != "" && u.Port() != "443") {
+		return false
+	}
+	if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
+		return publicIP(ip)
+	}
+	// Hostnames are resolved and every answer validated by guardedDialer before
+	// connecting; no subscription-specific host or URL authorization remains.
+	return true
 }
 
 var deviceHeaders = []string{
@@ -116,8 +119,8 @@ var deviceHeaders = []string{
 }
 
 func (f *fetcher) Fetch(ctx context.Context, u *url.URL, headers http.Header) (fetched, error) {
-	if !f.allowedURL(u) {
-		return fetched{}, errors.New("upstream host is not allowed")
+	if !allowedURL(u) {
+		return fetched{}, errors.New("upstream address is not permitted")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {

@@ -1,6 +1,6 @@
 # double-subscription
 
-Private, self-hosted Go subscription transformer for Happ/Xray. Standard library
+Self-hosted Go subscription transformer for Happ/Xray. Standard library
 only. No traffic proxy runs on this server: it fetches and transforms subscription
 documents; the resulting clients carry the actual VPN traffic.
 
@@ -26,8 +26,9 @@ clients never send fragments. Available exit selectors:
 The Timeweb option does **not** traverse the main VPS or use Amnezia's TCP 5433.
 The independent 5434 relay accepts any source IP with its existing username/password;
 its former source-IP whitelist was removed at the owner's request on 2026-11-12.
-All selectors share the same source allowlist and preserve paid exits for
-YouTube/Telegram. A selector is available only when its private exit is configured.
+All selectors accept public HTTPS subscriptions without subscription authorization
+and preserve paid exits for YouTube/Telegram. A selector is available only when
+its private exit is configured.
 Import the selected URL
 once into Happ and refresh normally; every successful refresh fetches the current
 upstream list and transforms **every** connection. There is no shared device cache.
@@ -40,7 +41,9 @@ the displayed title, but the returned title identifies the selected exit/routing
 
 The root and unknown routes return generic 404 responses with no route examples;
 health and admin endpoints are not publicly accessible. Knowing a route is not
-authentication: the exact source allowlist and HTTPS remain the security controls.
+authentication: subscription authorization is deliberately disabled. The public
+fetch safety controls below do not protect the configured exit credential from
+someone who knows a route and supplies a supported public subscription.
 
 ### Routing
 
@@ -102,16 +105,20 @@ successful conversion of the actual subscription. Do not guess an HWID to test i
 
 ## Security and privacy
 
-This endpoint returns credentials, including the Netherlands exit credential.
-Treat its full URL like a password. HTTPS protects it in transit, **not** from
+This endpoint returns credentials, including the selected exit credential.
+**There is no subscription URL/host allowlist or authentication.** Anyone knowing
+a valid route can supply a supported public subscription and obtain the configured
+exit credential. This is the owner's explicitly requested public access policy;
+a hidden home page is not access control.
+
+Treat provider subscription URLs like passwords. HTTPS protects them in transit, **not** from
 clipboard history, screenshots, browser history or the devices it is imported on.
 The VPS operator necessarily handles the provider token and device headers in memory.
 
-Production requires an **exact source-URL SHA-256 allowlist** and an exact upstream
-hostname allowlist. Arbitrary subscriptions are not accepted, so the endpoint is
-not an open fetch proxy or public distributor of the private exit credential.
-Changing the upstream token/query requires an allowlist update. The hash itself
-is not a bearer credential; it does not replace secrecy of the source URL.
+Any public HTTPS subscription can be transformed without registration or
+configuration changes. Legacy `allowed_hosts` and `allowed_source_sha256` config
+fields are accepted but **ignored** for upgrade compatibility; remove them from
+old files to avoid implying restrictions that no longer exist.
 
 Upstream fetching permits HTTPS/443 only, validates every DNS answer, blocks
 private/special addresses, dials the validated IP (no DNS-rebinding second lookup),
@@ -157,6 +164,8 @@ multi-entry subscriptions, implicit fallback, HWID isolation, raw URL/query hand
 atomic failure, SSRF/DNS rebinding, redirects, rate/concurrency limits and privacy.
 Tests use synthetic credentials only. HTTP/fetch tests use internal test seams;
 only a real provider refresh and client traffic test prove live compatibility.
+Authorization-removal tests use mocked origins and synthetic subscription data;
+they do not fetch a user's subscription.
 
 ## Operations
 
