@@ -29,6 +29,10 @@ inventory, not hardcoded into this repository.
    `users` credentials. Do not commit these files or change existing listeners/ACLs.
    The supplied unit loads all three; omit the optional credential/flag pairs for
    deployments that intentionally enable only the default route.
+   Production `netherlands-timeweb-socks` uses the **independent Timeweb 3proxy
+   on 5434**, not Amnezia's 5433. Its former source-IP restriction has been removed;
+   strong authentication remains mandatory. Keep the existing independent account
+   credentials in the private outbound file, not the separate Amnezia account.
 6. Copy `service.example.json` to `/etc/double/service.json`, also 0600. Add the
    exact paid subscription hostname and the source URL digest. Compute that digest
    without putting the bearer URL into shell history or process arguments:
@@ -77,6 +81,8 @@ curl --fail --silent http://127.0.0.1:8090/healthz
 systemd snapshots credentials at process start; a restart is required. Keep the
 old files for narrow rollback, and do not restore an unrelated server/panel backup.
 Changing the exit credential requires clients to refresh the transformed subscription.
+An endpoint change is a runtime credential-file update, not a Go code change.
+Clients must refresh and reconnect to stop using a previously cached endpoint.
 
 ## Release / rollback
 

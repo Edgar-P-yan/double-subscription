@@ -21,9 +21,11 @@ clients never send fragments. Available exit selectors:
 | --- | --- |
 | `netherlands` | Netherlands VLESS/REALITY on the main VPS |
 | `netherlands-socks` | Main VPS's existing authenticated Mixed/SOCKS inbound |
-| `netherlands-timeweb-socks` | Existing public Timeweb Amnezia SOCKS inbound, directly after the paid relay |
+| `netherlands-timeweb-socks` | Independent authenticated Timeweb 3proxy on TCP 5434, directly after the paid relay |
 
-The Timeweb option does **not** traverse the main VPS or use the main-only relay.
+The Timeweb option does **not** traverse the main VPS or use Amnezia's TCP 5433.
+The independent 5434 relay accepts any source IP with its existing username/password;
+its former source-IP whitelist was removed at the owner's request on 2026-11-12.
 All selectors share the same source allowlist and preserve paid exits for
 YouTube/Telegram. A selector is available only when its private exit is configured.
 Import the selected URL
@@ -53,15 +55,18 @@ authentication: the exact source allowlist and HTTPS remain the security control
 - Each output entry is a full Xray JSON configuration. Happ passes these through
   to Xray; app-level routing UI settings do not override the generated JSON.
 
-### Existing TCP-only SOCKS listeners
+### TCP-compatible SOCKS profiles
 
-The two deployed SOCKS options expose TCP only. For these options, ordinary UDP
+The main Mixed/SOCKS inbound is TCP-only. The generated SOCKS profiles retain
+TCP-compatible DNS settings: ordinary UDP
 resolver addresses become routed `tcp://` addresses using the **same resolver IPs,
 ports, matching conditions and FakeDNS settings**. Existing DoH/TCP/local-mode
 resolvers remain unchanged. Originally proxied UDP/53 is handled by the client DNS
-adapter; explicit original DNS bypass/block decisions still win. Arbitrary UDP
-traffic through the SOCKS exit is unsupported; YouTube/Telegram UDP still follows
-the original paid route. This does not open UDP ports or modify existing inbounds.
+adapter; explicit original DNS bypass/block decisions still win. YouTube/Telegram
+UDP still follows the original paid route. The independent Timeweb 3proxy itself
+supports authenticated TCP and UDP, verified from both the main VPS and another
+VPS; this does not establish arbitrary end-to-end UDP support for every generated
+paid-relay chain. The existing TCP-compatible profile behaviour is retained.
 
 Standard SOCKS5 is **not encrypted** between the paid relay and the SOCKS endpoint,
 including SOCKS authentication. The paid first hop is encrypted, but does not make
