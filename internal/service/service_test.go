@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -31,6 +32,10 @@ func configFor(t *testing.T) Config {
 	return Config{Listen: "127.0.0.1:8090", AllowedHosts: []string{"provider.example"}, AllowedSourceSHA256: []string{SourceHash(u)}}
 }
 
+func testExits() map[string]chain.Exit {
+	return map[string]chain.Exit{"netherlands": {Outbound: chain.Object{"tag": "exit", "protocol": "vless", "settings": chain.Object{}}, Name: "Netherlands REALITY"}}
+}
+
 type fetchFunc func(context.Context, *url.URL, http.Header) (fetched, error)
 
 func (f fetchFunc) Fetch(ctx context.Context, u *url.URL, h http.Header) (fetched, error) {
@@ -52,7 +57,7 @@ func TestRawURLRoundTrip(t *testing.T) {
 }
 
 func TestHandlerFullSubscriptionAndPrivacy(t *testing.T) {
-	h := New(configFor(t), chain.Object{"tag": "exit", "protocol": "vless", "settings": chain.Object{}})
+	h := New(configFor(t), testExits())
 	called := false
 	h.fetch = fetchFunc(func(ctx context.Context, u *url.URL, header http.Header) (fetched, error) {
 		called = true
@@ -93,7 +98,7 @@ func TestHandlerFullSubscriptionAndPrivacy(t *testing.T) {
 }
 
 func TestRejectBeforeFetchAndSanitizeErrors(t *testing.T) {
-	h := New(configFor(t), chain.Object{})
+	h := New(configFor(t), testExits())
 	h.fetch = fetchFunc(func(context.Context, *url.URL, http.Header) (fetched, error) {
 		t.Fatal("unexpected upstream fetch")
 		return fetched{}, nil
@@ -101,7 +106,7 @@ func TestRejectBeforeFetchAndSanitizeErrors(t *testing.T) {
 	for _, tc := range []struct {
 		method, path string
 		status       int
-	}{{"GET", "/healthz", 200}, {"POST", "/netherlands/" + sourceURL, 405}, {"GET", "/other/" + sourceURL, 400}, {"GET", "/netherlands/https://provider.example/OTHER-PRIVATE", 403}, {"GET", "/netherlands/https://127.0.0.1/private", 403}} {
+	}{{"GET", "/healthz", 404}, {"POST", "/netherlands/" + sourceURL, 405}, {"GET", "/other/" + sourceURL, 404}, {"GET", "/netherlands/https://provider.example/OTHER-PRIVATE", 403}, {"GET", "/netherlands/https://127.0.0.1/private", 403}} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
 		if w.Code != tc.status {
@@ -111,7 +116,7 @@ func TestRejectBeforeFetchAndSanitizeErrors(t *testing.T) {
 			t.Fatal("error leaked source URL")
 		}
 	}
-	h = New(configFor(t), chain.Object{})
+	h = New(configFor(t), testExits())
 	h.fetch = fetchFunc(func(context.Context, *url.URL, http.Header) (fetched, error) {
 		return fetched{}, errors.New("failed SECRET URL and HWID")
 	})
@@ -123,7 +128,7 @@ func TestRejectBeforeFetchAndSanitizeErrors(t *testing.T) {
 }
 
 func TestNoDeviceCacheAndFailWholeSubscription(t *testing.T) {
-	h := New(configFor(t), chain.Object{})
+	h := New(configFor(t), testExits())
 	var ids []string
 	h.fetch = fetchFunc(func(_ context.Context, _ *url.URL, header http.Header) (fetched, error) {
 		ids = append(ids, header.Get("X-Hwid"))
@@ -212,7 +217,7 @@ func TestFetcherHeaderAllowlistAndNoProxy(t *testing.T) {
 }
 
 func TestConcurrencyAndRateLimits(t *testing.T) {
-	h := New(configFor(t), chain.Object{})
+	h := New(configFor(t), testExits())
 	start, release := make(chan struct{}, 4), make(chan struct{})
 	h.fetch = fetchFunc(func(context.Context, *url.URL, http.Header) (fetched, error) {
 		start <- struct{}{}
@@ -235,7 +240,7 @@ func TestConcurrencyAndRateLimits(t *testing.T) {
 	}
 	close(release)
 	wg.Wait()
-	h = New(configFor(t), chain.Object{})
+	h = New(configFor(t), testExits())
 	for i := 0; i < 10; i++ {
 		if !h.allowRate() {
 			t.Fatal("unexpected rate limit")
@@ -265,7 +270,7 @@ func TestReadConfig(t *testing.T) {
 }
 
 func TestInternalStatusIsLocalOnly(t *testing.T) {
-	h := New(configFor(t), chain.Object{})
+	h := New(configFor(t), testExits())
 	for _, tc := range []struct {
 		remote string
 		status int
@@ -276,6 +281,84 @@ func TestInternalStatusIsLocalOnly(t *testing.T) {
 		h.ServeHTTP(w, r)
 		if w.Code != tc.status {
 			t.Fatalf("remote %s got %d", tc.remote, w.Code)
+		}
+	}
+}
+
+func TestAllExitRoutesAndSubscriptionTitles(t *testing.T) {
+	exits := testExits()
+	for _, tc := range []struct{ node, name string }{{"netherlands-socks", "Netherlands SOCKS (TCP)"}, {"netherlands-timeweb-socks", "Netherlands Timeweb SOCKS (TCP)"}} {
+		exits[tc.node] = chain.Exit{Name: tc.name, TCPOnly: true, Outbound: chain.Object{"tag": "exit", "protocol": "socks", "settings": chain.Object{"servers": []any{chain.Object{"address": "203.0.113.20", "port": 5432}}}}}
+	}
+	for node, exit := range exits {
+		for _, original := range []string{"AllVPN", "base64:" + base64.StdEncoding.EncodeToString([]byte("Моя подписка")), ""} {
+			h := New(configFor(t), exits)
+			h.fetch = fetchFunc(func(_ context.Context, u *url.URL, header http.Header) (fetched, error) {
+				if u.String() != sourceURL {
+					t.Fatal("route changed source query/escaping")
+				}
+				return fetched{Body: []byte(vless), Header: http.Header{"Profile-Title": []string{original}}}, nil
+			})
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest("GET", "/"+node+"/"+sourceURL, nil))
+			if w.Code != 200 {
+				t.Fatalf("%s status %d", node, w.Code)
+			}
+			title, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(w.Header().Get("Profile-Title"), "base64:"))
+			if err != nil || !strings.Contains(string(title), " + "+exit.Description()) {
+				t.Fatal("wrong subscription exit/routing title")
+			}
+			name := original
+			if original == "" {
+				name = "Subscription"
+			} else if strings.HasPrefix(original, "base64:") {
+				name = "Моя подписка"
+			}
+			if !strings.HasPrefix(string(title), name+" + ") {
+				t.Fatal("lost original subscription title")
+			}
+			if !strings.Contains(w.Header().Get("Content-Disposition"), node) {
+				t.Fatal("wrong download name")
+			}
+			var configs []chain.Object
+			if json.Unmarshal(w.Body.Bytes(), &configs) != nil || !strings.Contains(configs[0]["remarks"].(string), exit.Description()) {
+				t.Fatal("connection name does not identify actual exit/routing")
+			}
+		}
+		_, u, err := ParseSource("/" + node + "/" + strings.TrimPrefix(sourceURL, "https://"))
+		if err != nil || SourceHash(u) != configFor(t).AllowedSourceSHA256[0] {
+			t.Fatal("different source hash for exit alias")
+		}
+	}
+}
+
+func TestUnrecognizedPathsDiscloseNoRoutes(t *testing.T) {
+	h := New(configFor(t), testExits())
+	h.fetch = fetchFunc(func(context.Context, *url.URL, http.Header) (fetched, error) {
+		t.Fatal("unexpected fetch")
+		return fetched{}, nil
+	})
+	for _, path := range []string{"/", "/?query=1", "/unknown", "/latvia/" + sourceURL, "/netherlands/", "/netherlands-socks/" + sourceURL} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != 404 || strings.TrimSpace(w.Body.String()) != "not found" {
+			t.Fatalf("route hint on unrecognized path: %d %q", w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestHealthIsLocalOnly(t *testing.T) {
+	for _, tc := range []struct {
+		remote string
+		status int
+	}{{"127.0.0.1:12345", 200}, {"[::1]:12345", 200}, {"192.0.2.1:12345", 404}} {
+		h := New(configFor(t), testExits())
+		r := httptest.NewRequest("GET", "/healthz", nil)
+		r.RemoteAddr = tc.remote
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != tc.status {
+			t.Fatal("health route exposed externally")
 		}
 	}
 }

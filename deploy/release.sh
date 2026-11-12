@@ -23,7 +23,14 @@ set -euo pipefail
 release=$1
 binary=/opt/double/releases/$release/double
 chmod 755 "$binary"
-"$binary" -check -config /etc/double/service.json -exit /etc/double/netherlands.json
+check_args=(-check -config /etc/double/service.json -exit /etc/double/netherlands.json)
+if [[ -f /etc/double/netherlands-socks.json ]]; then
+  check_args+=(-exit-socks /etc/double/netherlands-socks.json)
+fi
+if [[ -f /etc/double/netherlands-timeweb-socks.json ]]; then
+  check_args+=(-exit-timeweb-socks /etc/double/netherlands-timeweb-socks.json)
+fi
+"$binary" "${check_args[@]}"
 previous=$(readlink /opt/double/current || true)
 ln -sfn "releases/$release" /opt/double/current
 started=false

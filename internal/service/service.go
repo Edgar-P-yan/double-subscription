@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -71,7 +72,7 @@ func ParseSource(requestURI string) (string, *url.URL, error) {
 		return "", nil, errors.New("invalid subscription route")
 	}
 	node, raw, ok := strings.Cut(strings.TrimPrefix(requestURI, "/"), "/")
-	if !ok || node != "netherlands" || raw == "" {
+	if !ok || !validNode(node) || raw == "" {
 		return "", nil, errors.New("unknown exit node or missing subscription URL")
 	}
 	if !strings.Contains(raw, "://") {
@@ -103,7 +104,7 @@ type sourceFetcher interface {
 
 type Handler struct {
 	config          Config
-	exit            chain.Object
+	exits           map[string]chain.Exit
 	fetch           sourceFetcher
 	slots           chan struct{}
 	mu              sync.Mutex
@@ -115,8 +116,30 @@ type Handler struct {
 	lastSuccessUnix atomic.Int64
 }
 
-func New(c Config, exit chain.Object) *Handler {
-	return &Handler{config: c, exit: exit, fetch: newFetcher(c.AllowedHosts), slots: make(chan struct{}, 4), tokens: 10, last: time.Now()}
+func New(c Config, exits map[string]chain.Exit) *Handler {
+	return &Handler{config: c, exits: exits, fetch: newFetcher(c.AllowedHosts), slots: make(chan struct{}, 4), tokens: 10, last: time.Now()}
+}
+
+func validNode(node string) bool {
+	return node == "netherlands" || node == "netherlands-socks" || node == "netherlands-timeweb-socks"
+}
+
+// Encode Unicode titles consistently for Happ; never derive a fallback from the
+// source URL because it contains a bearer token.
+func subscriptionTitle(original string, exit chain.Exit) string {
+	if strings.HasPrefix(original, "base64:") {
+		encoded := strings.TrimPrefix(original, "base64:")
+		for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
+			if decoded, err := encoding.DecodeString(encoded); err == nil {
+				original = string(decoded)
+				break
+			}
+		}
+	}
+	if strings.TrimSpace(original) == "" {
+		original = "Subscription"
+	}
+	return "base64:" + base64.StdEncoding.EncodeToString([]byte(original+" + "+exit.Description()))
 }
 
 func (h *Handler) allowSource(u *url.URL) bool {
@@ -177,6 +200,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.RequestURI == "/healthz" {
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if host != "127.0.0.1" && host != "::1" {
+			h.fail(w, 404, "not found")
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method != http.MethodHead {
 			_, _ = io.WriteString(w, "{\"status\":\"ok\"}\n")
@@ -203,13 +231,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, 429, "refresh rate exceeded; try again shortly")
 		return
 	}
-	_, source, err := ParseSource(r.RequestURI)
+	node, source, err := ParseSource(r.RequestURI)
 	if err != nil {
-		h.fail(w, 400, "use /netherlands/https://provider.example/subscription or /netherlands/provider.example/subscription")
+		h.fail(w, 404, "not found")
+		return
+	}
+	exit, enabled := h.exits[node]
+	if !enabled {
+		h.fail(w, 404, "not found")
 		return
 	}
 	if !h.allowSource(source) {
-		h.fail(w, 403, "subscription is not authorized for this private converter")
+		h.fail(w, 403, "forbidden")
 		return
 	}
 	select {
@@ -229,7 +262,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(key, v)
 		}
 	}
-	output, count, err := chain.Transform(upstream.Body, h.exit, upstream.Header.Get("Routing") != "" && upstream.Header.Get("Routing") != "happ://routing/off")
+	output, count, err := chain.Transform(upstream.Body, exit, upstream.Header.Get("Routing") != "" && upstream.Header.Get("Routing") != "happ://routing/off")
 	if err != nil {
 		// chain errors contain only static messages, never input or URLs.
 		h.fail(w, 422, err.Error())
@@ -240,7 +273,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Content-Disposition", "attachment; filename=double-netherlands.json")
+	w.Header().Set("Profile-Title", subscriptionTitle(upstream.Header.Get("Profile-Title"), exit))
+	w.Header().Set("Content-Disposition", "attachment; filename=double-"+node+".json")
 	w.Header().Set("X-Double-Connections", jsonNumber(count))
 	h.success.Add(1)
 	h.lastCount.Store(uint64(count))

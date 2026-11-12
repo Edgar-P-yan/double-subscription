@@ -9,19 +9,42 @@ documents; the resulting clients carry the actual VPN traffic.
 ```text
 https://double.freemerightnow.com/netherlands/https://provider.example/subscription/token?key=value
 https://double.freemerightnow.com/netherlands/provider.example/subscription/token?key=value
+https://double.freemerightnow.com/netherlands-socks/provider.example/subscription/token?key=value
+https://double.freemerightnow.com/netherlands-timeweb-socks/provider.example/subscription/token?key=value
 ```
 
 Append the original subscription **as-is**, not URL-encoded as a whole. Preserve
 its existing `%` escapes and query string. Do not append a fragment (`#...`): HTTP
-clients never send fragments. Only `netherlands` is supported. Import this URL
+clients never send fragments. Available exit selectors:
+
+| Selector | Second hop for other originally proxied traffic |
+| --- | --- |
+| `netherlands` | Netherlands VLESS/REALITY on the main VPS |
+| `netherlands-socks` | Main VPS's existing authenticated Mixed/SOCKS inbound |
+| `netherlands-timeweb-socks` | Existing public Timeweb Amnezia SOCKS inbound, directly after the paid relay |
+
+The Timeweb option does **not** traverse the main VPS or use the main-only relay.
+All selectors share the same source allowlist and preserve paid exits for
+YouTube/Telegram. A selector is available only when its private exit is configured.
+Import the selected URL
 once into Happ and refresh normally; every successful refresh fetches the current
 upstream list and transforms **every** connection. There is no shared device cache.
+
+Subscription titles and per-connection remarks preserve the original name and add
+` + <selected exit> · YouTube/Telegram paid`. The `Profile-Title` header is UTF-8
+base64-encoded, supporting original plain/base64 and Unicode names. The fallback
+name is `Subscription`, never a bearer URL. Client UI length limits may truncate
+the displayed title, but the returned title identifies the selected exit/routing.
+
+The root and unknown routes return generic 404 responses with no route examples;
+health and admin endpoints are not publicly accessible. Knowing a route is not
+authentication: the exact source allowlist and HTTPS remain the security controls.
 
 ### Routing
 
 - Originally proxied **YouTube and Telegram** traffic exits through the connection's
   original paid relay or balancer. Telegram includes IPv4/IPv6 MTProto ranges.
-- Other originally proxied traffic takes **paid relay → Netherlands → internet**.
+- Other originally proxied traffic takes **paid relay → selected exit → internet**.
 - Original direct/block rules, order, conditions, outbounds, fallback behaviour,
   balancers, DNS, FakeDNS and observatories are preserved. Classification happens
   **after** the original policy selects a paid path; exceptions cannot override an
@@ -29,6 +52,21 @@ upstream list and transforms **every** connection. There is no shared device cac
 - Happ's virtual DNS `240.1.1.1:53` is intercepted locally by Xray's DNS outbound.
 - Each output entry is a full Xray JSON configuration. Happ passes these through
   to Xray; app-level routing UI settings do not override the generated JSON.
+
+### Existing TCP-only SOCKS listeners
+
+The two deployed SOCKS options expose TCP only. For these options, ordinary UDP
+resolver addresses become routed `tcp://` addresses using the **same resolver IPs,
+ports, matching conditions and FakeDNS settings**. Existing DoH/TCP/local-mode
+resolvers remain unchanged. Originally proxied UDP/53 is handled by the client DNS
+adapter; explicit original DNS bypass/block decisions still win. Arbitrary UDP
+traffic through the SOCKS exit is unsupported; YouTube/Telegram UDP still follows
+the original paid route. This does not open UDP ports or modify existing inbounds.
+
+Standard SOCKS5 is **not encrypted** between the paid relay and the SOCKS endpoint,
+including SOCKS authentication. The paid first hop is encrypted, but does not make
+this next leg TLS. Destination HTTPS still protects application content. Use the
+REALITY option when encryption of that second leg is required.
 
 ### Device-bound subscriptions
 
@@ -102,6 +140,10 @@ starting a VPN (input/output and exit file contain credentials):
 ```sh
 umask 077
 bin/double -transform -exit private/netherlands.json < private/provider.json > private/result.json
+
+bin/double -transform -exit private/netherlands.json \
+  -exit-socks private/netherlands-socks.json -node netherlands-socks \
+  < private/provider.json > private/result-socks.json
 ```
 
 Validate each output entry using the Xray version embedded in Happ, not a different
@@ -114,8 +156,9 @@ only a real provider refresh and client traffic test prove live compatibility.
 ## Operations
 
 See [deploy/README.md](deploy/README.md) for installation, allowlist updates,
-versioned releases, TLS renewal and rollback. `/healthz` is a public, secret-free
-liveness response; it does **not** fetch or prove the paid subscription works.
+versioned releases, TLS renewal and rollback. `/healthz` is a **loopback-only**
+liveness response, blocked by public Nginx; it does not fetch or prove the paid
+subscription works. There is no public service information/home page.
 
 ### Bundled rule data
 

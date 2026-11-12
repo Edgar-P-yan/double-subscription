@@ -10,6 +10,18 @@ import (
 
 type Object = map[string]any
 
+// Exit describes the selected second hop. TCPOnly adapts DNS transport for
+// existing SOCKS listeners that do not expose a usable UDP relay.
+type Exit struct {
+	Outbound Object
+	Name     string
+	TCPOnly  bool
+}
+
+func (e Exit) Description() string {
+	return e.Name + " · YouTube/Telegram paid"
+}
+
 var paidProtocols = map[string]bool{
 	"vless": true, "vmess": true, "trojan": true, "shadowsocks": true,
 	"socks": true, "http": true, "hysteria": true, "wireguard": true, "masque": true,
@@ -81,7 +93,7 @@ func prefixed(tag string, prefixes []string) bool {
 	return false
 }
 
-// ValidateExit accepts a single unchained VLESS outbound or a full connection.
+// ValidateExit accepts one unchained VLESS/SOCKS outbound or a full connection.
 // All error messages are static: input can contain bearer credentials.
 func ValidateExit(data []byte) (Object, error) {
 	var v Object
@@ -95,15 +107,15 @@ func ValidateExit(data []byte) (Object, error) {
 			return nil, errors.New("invalid exit outbounds")
 		}
 		for _, out := range outbounds {
-			if text(out["protocol"]) == "vless" {
+			if protocol := text(out["protocol"]); protocol == "vless" || protocol == "socks" {
 				candidates = append(candidates, out)
 			}
 		}
 	} else {
 		candidates = []Object{v}
 	}
-	if len(candidates) != 1 || text(candidates[0]["protocol"]) != "vless" {
-		return nil, errors.New("exit must identify one VLESS outbound")
+	if len(candidates) != 1 || (text(candidates[0]["protocol"]) != "vless" && text(candidates[0]["protocol"]) != "socks") {
+		return nil, errors.New("exit must identify one VLESS or SOCKS outbound")
 	}
 	exit := candidates[0]
 	if exit["proxySettings"] != nil || text(object(object(exit["streamSettings"])["sockopt"])["dialerProxy"]) != "" {
@@ -114,14 +126,22 @@ func ValidateExit(data []byte) (Object, error) {
 		return nil, errors.New("exit has no settings")
 	}
 	server := settings
-	if next, ok := settings["vnext"]; ok {
+	serverKey := "vnext"
+	if text(exit["protocol"]) == "socks" {
+		serverKey = "servers"
+		if settings[serverKey] == nil {
+			return nil, errors.New("SOCKS exit requires one server")
+		}
+	}
+	if next, ok := settings[serverKey]; ok {
 		servers, err := objects(next)
 		if err != nil || len(servers) != 1 {
 			return nil, errors.New("exit must identify one server")
 		}
 		server = servers[0]
 	}
-	if text(server["address"]) == "" || server["port"] == nil {
+	port, validPort := server["port"].(float64)
+	if text(server["address"]) == "" || !validPort || port < 1 || port > 65535 || port != float64(int(port)) {
 		return nil, errors.New("invalid exit server")
 	}
 	return clone(exit), nil
@@ -131,8 +151,16 @@ type target struct{ kind, name string }
 
 // Compose preserves original decisions, then splits only paid-proxied traffic:
 // Telegram/YouTube -> the original paid target; everything else -> paid -> exit.
-func Compose(original, exit Object) (Object, error) {
+func Compose(original Object, exit Exit) (Object, error) {
 	c := clone(original)
+	if c["dns"] == nil {
+		c["dns"] = Object{"servers": []any{"1.1.1.1", "8.8.8.8"}}
+	}
+	if exit.TCPOnly {
+		if err := tcpDNS(object(c["dns"])); err != nil {
+			return nil, err
+		}
+	}
 	outbounds, err := objects(c["outbounds"])
 	if err != nil || len(outbounds) == 0 {
 		return nil, errors.New("connection has no outbounds")
@@ -248,6 +276,7 @@ func Compose(original, exit Object) (Object, error) {
 			}
 		}
 	}
+	dnsTag := allocate("dns_")
 	var internal, additions []Object
 	wrappers := map[target]string{}
 	wrap := func(t target) string {
@@ -261,7 +290,7 @@ func Compose(original, exit Object) (Object, error) {
 			additions = append(additions, Object{"tag": dialer, "protocol": "loopback", "settings": Object{"inboundTag": hop}})
 			internal = append(internal, Object{"type": "field", "inboundTag": []string{hop}, "balancerTag": t.name, "ruleTag": allocate("dial_rule_")})
 		}
-		exitCopy := clone(exit)
+		exitCopy := clone(exit.Outbound)
 		exitTag := allocate("exit_")
 		exitCopy["tag"] = exitTag
 		stream := object(exitCopy["streamSettings"])
@@ -279,6 +308,11 @@ func Compose(original, exit Object) (Object, error) {
 		appHop, destination := allocate("app_in_"), allocate("app_")
 		additions = append(additions, Object{"tag": destination, "protocol": "loopback", "settings": Object{
 			"inboundTag": appHop, "sniffing": Object{"enabled": true, "destOverride": []string{"fakedns", "http", "tls", "quic"}, "routeOnly": true}}})
+		if exit.TCPOnly {
+			// Classify after the original policy, so explicit DNS bypass/blocks
+			// retain precedence. Built-in resolvers use TCP for these exits.
+			internal = append(internal, Object{"type": "field", "inboundTag": []string{appHop}, "network": "udp", "port": "53", "outboundTag": dnsTag, "ruleTag": allocate("tcp_dns_")})
+		}
 		for _, match := range []struct {
 			field, label string
 			values       []string
@@ -314,14 +348,10 @@ func Compose(original, exit Object) (Object, error) {
 	if len(wrappers) == 0 {
 		return nil, errors.New("no paid-proxy routes to transform")
 	}
-	dnsTag := allocate("dns_")
 	additions = append(additions, Object{"tag": dnsTag, "protocol": "dns", "settings": Object{}})
 	routing["rules"] = list(append(append([]Object{{"type": "field", "ruleTag": allocate("happ_dns_"), "ip": []string{"240.1.1.1"},
 		"port": "53", "network": "tcp,udp", "outboundTag": dnsTag}}, internal...), rules...))
 	c["outbounds"] = list(append(outbounds, additions...))
-	if c["dns"] == nil {
-		c["dns"] = Object{"servers": []string{"1.1.1.1", "8.8.8.8"}}
-	}
-	c["remarks"] = text(c["remarks"]) + " · Netherlands · YouTube/Telegram paid"
+	c["remarks"] = text(c["remarks"]) + " + " + exit.Description()
 	return c, nil
 }

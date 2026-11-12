@@ -17,6 +17,8 @@ func testProxy(tag string) Object {
 		"streamSettings": Object{"network": "tcp", "security": "tls", "tlsSettings": Object{"serverName": "relay.example"}}}
 }
 
+func testExit() Exit { return Exit{Outbound: testProxy("exit"), Name: "Netherlands REALITY"} }
+
 func testConnection(balanced bool) Object {
 	c := Object{"remarks": "Synthetic", "dns": Object{"servers": []any{"fakedns", "1.1.1.1"}},
 		"fakedns":   []any{Object{"ipPool": "198.18.0.0/15", "poolSize": 1024}},
@@ -41,7 +43,7 @@ func testConnection(balanced bool) Object {
 
 // Evaluate the actual generated classification rules through loopback stages.
 // DNS and geodata resolution belong to Xray and are tested using its validator.
-func testRoute(t *testing.T, config Object, domain, ip string, port string) string {
+func testRoute(t *testing.T, config Object, domain, ip string, port string, networks ...string) string {
 	t.Helper()
 	c := clone(config)
 	rules, _ := objects(object(c["routing"])["rules"])
@@ -51,9 +53,16 @@ func testRoute(t *testing.T, config Object, domain, ip string, port string) stri
 		byTag[text(out["tag"])] = out
 	}
 	inbound := "socks"
+	network := "tcp"
+	if len(networks) > 0 {
+		network = networks[0]
+	}
 	for depth := 0; depth < 20; depth++ {
 		selected := ""
 		for _, r := range rules {
+			if allowed := text(r["network"]); allowed != "" && !contains(strings.Split(allowed, ","), network) {
+				continue
+			}
 			if tags, _ := stringsOf(r["inboundTag"]); len(tags) > 0 && !contains(tags, inbound) {
 				continue
 			}
@@ -126,13 +135,13 @@ func contains(values []string, s string) bool {
 func TestComposeRoutes(t *testing.T) {
 	for _, balanced := range []bool{true, false} {
 		t.Run(map[bool]string{true: "balanced", false: "single"}[balanced], func(t *testing.T) {
-			source, exit := testConnection(balanced), testProxy("exit")
-			before, exitBefore := clone(source), clone(exit)
+			source, exit := testConnection(balanced), testExit()
+			before, exitBefore := clone(source), clone(exit.Outbound)
 			c, err := Compose(source, exit)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(clone(source), before) || !reflect.DeepEqual(clone(exit), exitBefore) {
+			if !reflect.DeepEqual(clone(source), before) || !reflect.DeepEqual(clone(exit.Outbound), exitBefore) {
 				t.Fatal("mutated inputs")
 			}
 			paid := "proxy"
@@ -179,7 +188,7 @@ func TestFallbacksAndSeparatePaidTargets(t *testing.T) {
 	source := testConnection(true)
 	balancers, _ := objects(object(source["routing"])["balancers"])
 	delete(balancers[0], "fallbackTag")
-	c, err := Compose(source, testProxy("exit"))
+	c, err := Compose(source, testExit())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +203,7 @@ func TestFallbacksAndSeparatePaidTargets(t *testing.T) {
 	if !dialers["proxy"] || !dialers["proxy-2"] {
 		t.Fatal("original target dialers not preserved")
 	}
-	if _, err := Compose(c, testProxy("exit")); err == nil {
+	if _, err := Compose(c, testExit()); err == nil {
 		t.Fatal("accepted recursive transformation")
 	}
 }
@@ -212,7 +221,7 @@ func TestUnsafeRoutingRejected(t *testing.T) {
 	} {
 		c := clone(testConnection(true))
 		change(c)
-		if _, err := Compose(c, testProxy("exit")); err == nil {
+		if _, err := Compose(c, testExit()); err == nil {
 			t.Fatal("accepted unsafe routing")
 		}
 	}
@@ -221,7 +230,7 @@ func TestUnsafeRoutingRejected(t *testing.T) {
 func TestParseAndTransformEveryConnection(t *testing.T) {
 	array, _ := json.Marshal([]Object{testConnection(true), testConnection(false)})
 	for _, input := range [][]byte{[]byte(testURI + "\n" + testURI), []byte(base64.StdEncoding.EncodeToString([]byte(testURI + "\n" + testURI))), array} {
-		out, count, err := Transform(input, testProxy("exit"), false)
+		out, count, err := Transform(input, testExit(), false)
 		if err != nil || count != 2 {
 			t.Fatalf("count=%d err=%v", count, err)
 		}
@@ -247,7 +256,7 @@ func TestParseErrorsAreAtomicAndSecretFree(t *testing.T) {
 		strings.Replace(testURI, "#Example", "&unknown=PRIVATE-TOKEN#Example", 1),
 		strings.Replace(testURI, "#Example", "&type=ws#Example", 1),
 	} {
-		out, count, err := Transform([]byte(input), testProxy("exit"), false)
+		out, count, err := Transform([]byte(input), testExit(), false)
 		if err == nil || out != nil || count != 0 {
 			t.Fatal("partial or accepted invalid subscription")
 		}
@@ -255,7 +264,7 @@ func TestParseErrorsAreAtomicAndSecretFree(t *testing.T) {
 			t.Fatal("error leaked credential")
 		}
 	}
-	if _, _, err := Transform([]byte(testURI), testProxy("exit"), true); err == nil {
+	if _, _, err := Transform([]byte(testURI), testExit(), true); err == nil {
 		t.Fatal("discarded separate routing metadata")
 	}
 }
@@ -310,7 +319,7 @@ func TestOriginalRuleConditionsAndSelectors(t *testing.T) {
 	bs, _ := objects(object(c["routing"])["balancers"])
 	object(c["routing"])["balancers"] = append(list(bs), Object{"tag": "other", "selector": []any{"_"}})
 	before := clone(c)
-	out, err := Compose(c, testProxy("exit"))
+	out, err := Compose(c, testExit())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,12 +355,79 @@ func TestOriginalRuleConditionsAndSelectors(t *testing.T) {
 
 func TestSubscriptionSizeAndSingleJSON(t *testing.T) {
 	data, _ := json.Marshal(testConnection(true))
-	output, count, err := Transform(data, testProxy("exit"), false)
+	output, count, err := Transform(data, testExit(), false)
 	if err != nil || count != 1 || output[0] != '[' {
 		t.Fatal("single JSON did not become an array")
 	}
-	if _, _, err := Transform([]byte(strings.Repeat(testURI+"\n", MaxConnections+1)), testProxy("exit"), false); err == nil {
+	if _, _, err := Transform([]byte(strings.Repeat(testURI+"\n", MaxConnections+1)), testExit(), false); err == nil {
 		t.Fatal("accepted too many connections")
+	}
+}
+
+func TestSOCKSExitAndTCPDNS(t *testing.T) {
+	source := testConnection(true)
+	object(source["dns"])["servers"] = []any{
+		"fakedns", "1.1.1.2", "8.8.8.8:5353", "2606:4700:4700::1111",
+		Object{"address": "1.0.0.2", "port": 5353, "domains": []string{"domain:example.com"}, "skipFallback": true},
+		"https://1.1.1.1/dns-query", "tcp://8.8.4.4", "localhost",
+	}
+	before := clone(source)
+	for _, name := range []string{"Netherlands SOCKS (TCP)", "Netherlands Timeweb SOCKS (TCP)"} {
+		exit := Exit{Name: name, TCPOnly: true, Outbound: Object{"tag": "exit", "protocol": "socks", "settings": Object{"servers": []any{Object{
+			"address": "203.0.113.20", "port": 5432, "users": []any{Object{"user": "synthetic", "pass": "synthetic"}},
+		}}}}}
+		data, _ := json.Marshal(exit.Outbound)
+		if _, err := ValidateExit(data); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Compose(source, exit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		servers := object(c["dns"])["servers"].([]any)
+		want := []string{"fakedns", "tcp://1.1.1.2", "tcp://8.8.8.8:5353", "tcp://[2606:4700:4700::1111]"}
+		for i, expected := range want {
+			if servers[i] != expected {
+				t.Fatalf("resolver %d = %v", i, servers[i])
+			}
+		}
+		custom := object(servers[4])
+		if custom["address"] != "tcp://1.0.0.2:5353" || custom["skipFallback"] != true || len(custom["domains"].([]any)) != 1 {
+			t.Fatal("lost resolver identity or conditions")
+		}
+		if servers[5] != "https://1.1.1.1/dns-query" || servers[6] != "tcp://8.8.4.4" || servers[7] != "localhost" {
+			t.Fatal("changed non-UDP DNS")
+		}
+		if !reflect.DeepEqual(clone(source), before) {
+			t.Fatal("mutated original DNS")
+		}
+		if testRoute(t, c, "api.telegram.org", "", "443") != "balancer:paid" || testRoute(t, c, "www.youtube.com", "", "443") != "balancer:paid" {
+			t.Fatal("lost paid application exceptions")
+		}
+		if testRoute(t, c, "", "1.1.1.1", "53", "udp") != "local-dns" {
+			t.Fatal("UDP DNS was sent to TCP-only SOCKS")
+		}
+		if testRoute(t, c, "", "1.1.1.1", "53", "tcp") != "netherlands" {
+			t.Fatal("TCP DNS did not use exit")
+		}
+		if !strings.Contains(text(c["remarks"]), " + "+name) {
+			t.Fatal("wrong exit in connection name")
+		}
+		outs, _ := objects(c["outbounds"])
+		for _, out := range outs {
+			if strings.Contains(text(out["tag"]), "double_exit_") && text(out["protocol"]) != "socks" {
+				t.Fatal("wrong second-hop protocol")
+			}
+		}
+	}
+}
+
+func TestInvalidSOCKSExitRejected(t *testing.T) {
+	for _, settings := range []Object{{}, {"servers": []any{}}, {"servers": []any{Object{"address": "relay.example", "port": 0}}}, {"servers": []any{Object{"address": "relay.example", "port": 1.5}}}} {
+		data, _ := json.Marshal(Object{"tag": "exit", "protocol": "socks", "settings": settings})
+		if _, err := ValidateExit(data); err == nil {
+			t.Fatal("accepted invalid SOCKS exit")
+		}
 	}
 }
 

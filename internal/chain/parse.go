@@ -225,7 +225,7 @@ func parseVLESS(uri string) (Object, error) {
 }
 
 // Transform is atomic: an error on any entry returns no output.
-func Transform(data []byte, exit Object, hasRoutingHeader bool) ([]byte, int, error) {
+func Transform(data []byte, exit Exit, hasRoutingHeader bool) ([]byte, int, error) {
 	configs, fullJSON, err := Parse(data)
 	if err != nil {
 		return nil, 0, err

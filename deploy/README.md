@@ -8,7 +8,8 @@ The initial host and DNS records are tracked in the owner's private infrastructu
 inventory, not hardcoded into this repository.
 
 1. Test actual data delivery from Russian networks, not only TCP connection success.
-   Check SSH before deployment and HTTPS `/healthz` after certificate issuance.
+   Check SSH before deployment and an expected generic HTTPS 404 after certificate
+   issuance; `/healthz` is deliberately private.
 2. Point **only** `double.freemerightnow.com` at the selected host. Keep a DNS
    before-state snapshot. Publish AAAA only after verifying IPv6 end-to-end.
 3. Install Ubuntu `nginx`, `certbot`, `curl` and CA certificates. Create
@@ -21,6 +22,13 @@ inventory, not hardcoded into this repository.
 5. Store the **unchained Netherlands Direct** VLESS outbound in
    `/etc/double/netherlands.json`, root-owned mode 0600, parent directory 0700.
    It is not an existing chained, Latvia, Timeweb, or YouTube-only profile.
+   Store the existing authenticated SOCKS outbounds in
+   `/etc/double/netherlands-socks.json` and
+   `/etc/double/netherlands-timeweb-socks.json`, also root-owned 0600. Each uses
+   `protocol: socks`, `settings.servers` with `address`, `port`, and the existing
+   `users` credentials. Do not commit these files or change existing listeners/ACLs.
+   The supplied unit loads all three; omit the optional credential/flag pairs for
+   deployments that intentionally enable only the default route.
 6. Copy `service.example.json` to `/etc/double/service.json`, also 0600. Add the
    exact paid subscription hostname and the source URL digest. Compute that digest
    without putting the bearer URL into shell history or process arguments:
@@ -41,7 +49,8 @@ inventory, not hardcoded into this repository.
 8. Ensure `certbot.timer` is enabled and install a deploy hook that runs
    `nginx -t` followed by `systemctl reload nginx`. Validate renewal configuration
    with `certbot renew --dry-run` (staging CA) after the live issuance.
-9. Check HTTPS health, unknown-node/unauthorized-source errors, absence of bearer
+9. Check public root/health/unknown-node 404 responses and unauthorized-source 403,
+   loopback health, absence of bearer
    paths in logs, external inaccessibility of 8090, and raw URL integrity through
    Nginx. Then add the real converter URL to **the existing authorized Happ device**,
    with Send HWID enabled. Verify the actual number of converted connections and
@@ -57,7 +66,10 @@ Back up only the current private configuration into a root-only timestamped
 directory. Update the relevant source digests or exit file. Run:
 
 ```sh
-/opt/double/current/double -check -config /etc/double/service.json -exit /etc/double/netherlands.json
+/opt/double/current/double -check -config /etc/double/service.json \
+  -exit /etc/double/netherlands.json \
+  -exit-socks /etc/double/netherlands-socks.json \
+  -exit-timeweb-socks /etc/double/netherlands-timeweb-socks.json
 systemctl restart double
 curl --fail --silent http://127.0.0.1:8090/healthz
 ```
@@ -72,6 +84,9 @@ Changing the exit credential requires clients to refresh the transformed subscri
 `/opt/double/current`. A failed health check restores the previous binary when one
 exists. Do not reuse a release name for different code. The script does not update
 private credentials, Nginx or the unit file during ordinary binary releases.
+When changing the unit's CLI flags or credential layout, back up and roll back
+the unit/credentials together with the binary: an older binary may not accept
+new flags. Validate all configured exits before restarting.
 
 To roll back, repoint `current` to the known previous release and restart `double`.
 If a configuration change accompanied it, restore **only** that before-state.
@@ -81,10 +96,14 @@ services or restore old whole-host snapshots. Retain recovery material privately
 
 ## Troubleshooting
 
-- `/healthz` is only liveness, not a subscription/paid-path test.
+- `/healthz` is loopback-only liveness, not a subscription/paid-path test. Nginx
+  returns 404 for public health, root and admin paths and hides version numbers.
 - Over SSH, `curl http://127.0.0.1:8090/internal/status` reports aggregate refresh
   counts, last successful connection count and timestamp, never tokens or HWIDs.
   Nginx blocks this route externally. Counters reset on a process restart.
+- 404: wrong/unconfigured selector, missing source, or a deliberately private path.
+  Public errors give no route examples. Available selectors are documented privately
+  in this repository, not on the home page.
 - 403: the source URL or host is not allowlisted. Check the exact URL digest locally;
   never paste the URL into logs, a ticket or an online hash/converter website.
 - 422 + HWID message: the provider returned a placeholder. Enable HWID in Happ on

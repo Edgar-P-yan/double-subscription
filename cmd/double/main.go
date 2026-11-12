@@ -21,6 +21,9 @@ var version = "dev"
 func main() {
 	configPath := flag.String("config", "/etc/double/service.json", "private service configuration")
 	exitPath := flag.String("exit", "/etc/double/netherlands.json", "private unchained Netherlands VLESS outbound")
+	socksPath := flag.String("exit-socks", "", "optional private Netherlands SOCKS outbound")
+	timewebPath := flag.String("exit-timeweb-socks", "", "optional private Timeweb SOCKS outbound")
+	node := flag.String("node", "netherlands", "exit to use for offline -transform")
 	hashSource := flag.Bool("hash-source", false, "read one subscription URL from stdin and print its allowlist digest")
 	transform := flag.Bool("transform", false, "transform stdin to a JSON subscription on stdout, without network access")
 	check := flag.Bool("check", false, "validate configuration and exit without listening")
@@ -45,15 +48,36 @@ func main() {
 		fmt.Println(service.SourceHash(u))
 		return
 	}
-	exitData, err := os.ReadFile(*exitPath)
-	if err != nil {
-		log.Fatal("could not read private exit configuration")
-	}
-	exit, err := chain.ValidateExit(exitData)
-	if err != nil {
-		log.Fatal(err.Error())
+	exits := make(map[string]chain.Exit)
+	for _, spec := range []struct {
+		node, path, name, protocol string
+		tcpOnly                    bool
+	}{
+		{"netherlands", *exitPath, "Netherlands REALITY", "vless", false},
+		{"netherlands-socks", *socksPath, "Netherlands SOCKS (TCP)", "socks", true},
+		{"netherlands-timeweb-socks", *timewebPath, "Netherlands Timeweb SOCKS (TCP)", "socks", true},
+	} {
+		if spec.path == "" {
+			continue
+		}
+		exitData, err := os.ReadFile(spec.path)
+		if err != nil {
+			log.Fatal("could not read private exit configuration")
+		}
+		outbound, err := chain.ValidateExit(exitData)
+		if err != nil {
+			log.Fatal(err.Error())
+		}
+		if outbound["protocol"] != spec.protocol {
+			log.Fatal("exit protocol does not match selected route")
+		}
+		exits[spec.node] = chain.Exit{Outbound: outbound, Name: spec.name, TCPOnly: spec.tcpOnly}
 	}
 	if *transform {
+		exit, ok := exits[*node]
+		if !ok {
+			log.Fatal("offline exit is not configured")
+		}
 		data, err := io.ReadAll(io.LimitReader(os.Stdin, service.MaxInput+1))
 		if err != nil || len(data) > service.MaxInput {
 			log.Fatal("could not read input within size limit")
@@ -78,7 +102,7 @@ func main() {
 		fmt.Println("configuration valid")
 		return
 	}
-	handler := service.New(config, exit)
+	handler := service.New(config, exits)
 	server := &http.Server{Addr: config.Listen, Handler: handler,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second,
 		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
