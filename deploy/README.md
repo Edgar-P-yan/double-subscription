@@ -117,3 +117,9 @@ services or restore old whole-host snapshots. Retain recovery material privately
 - 429/503: wait, then refresh again. No per-device response cache exists.
 - Never enable Nginx/debug access logs to investigate a bearer URL. Reproduce with
   synthetic fixture inputs and report only status/count/timing, not contents.
+- A successful import or Xray `-test` is not proof of working traffic. With the
+  supplied Quattro export, SNI destination rewriting breaks nested REALITY even
+  though the same exit works directly. Use an explicitly selected SOCKS variant
+  if its plaintext second leg is acceptable; never silently change `/netherlands/`.
+  Otherwise-untagged internal DNS now reenters a safely inferred SOCKS/HTTP inbound
+  policy, retaining its balancer. Explicit provider DNS policies remain untouched.

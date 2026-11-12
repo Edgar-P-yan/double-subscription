@@ -55,6 +55,14 @@ someone who knows a route and supplies a supported public subscription.
   **after** the original policy selects a paid path; exceptions cannot override an
   explicit original bypass/block.
 - Happ's virtual DNS `240.1.1.1:53` is intercepted locally by Xray's DNS outbound.
+- When the provider's unrestricted paid catch-all is scoped to a SOCKS/HTTP
+  inbound, otherwise-untagged internal DNS reenters that application's original
+  policy through a unique internal tag and loopback outbound. This retains the
+  original balancer and earlier direct/block rules rather than falling back to the
+  first outbound. Resolver identities are unchanged. Explicit global/per-resolver
+  DNS tags, scripts and DNS redirects are not overridden; restricted rules are not
+  used to infer a DNS policy. The DNS tag must not equal the actual application
+  inbound tag: that triggers Xray's DNS self-loop prevention.
 - Each output entry is a full Xray JSON configuration. Happ passes these through
   to Xray; app-level routing UI settings do not override the generated JSON.
 
@@ -75,6 +83,24 @@ Standard SOCKS5 is **not encrypted** between the paid relay and the SOCKS endpoi
 including SOCKS authentication. The paid first hop is encrypted, but does not make
 this next leg TLS. Destination HTTPS still protects application content. Use the
 REALITY option when encryption of that second leg is required.
+
+### Provider compatibility: Quattro
+
+Offline Xray validation alone does not prove traffic delivery. In isolated tests
+of the supplied Quattro export, the paid relays redirected TLS destinations by
+SNI even when an IP was explicitly requested. The nested Netherlands REALITY
+connection therefore received the SNI site's real certificate instead of reaching
+the exit; direct Netherlands REALITY worked with exactly the same credentials.
+The `/netherlands/` selector remains REALITY and is **not** silently replaced with
+SOCKS. Do not change REALITY credentials or disable certificate verification to
+work around this path behaviour.
+
+Both `/netherlands-socks/` and `/netherlands-timeweb-socks/` passed isolated HTTPS,
+paid-only YouTube/Telegram-equivalent exit checks and real DNS checks with the
+provider's original balancer intact, after the internal DNS policy fix above.
+Use one of those selectors for this Quattro export, accepting the unencrypted
+SOCKS-leg limitation. This does not prove compatibility with every provider relay
+or a refreshed subscription; refresh/import remains a separate client check.
 
 ### Device-bound subscriptions
 

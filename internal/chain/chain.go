@@ -244,6 +244,7 @@ func Compose(original Object, exit Exit) (Object, error) {
 		}
 		prefixes = append(prefixes, selector...)
 	}
+	dnsClientTag := dnsPolicyInbound(c, rules, paid, paidBalancers)
 	if inbounds, e := objects(c["inbounds"]); e == nil {
 		for _, in := range inbounds {
 			used[text(in["tag"])] = true
@@ -252,6 +253,7 @@ func Compose(original Object, exit Exit) (Object, error) {
 	for _, r := range rules {
 		used[text(r["ruleTag"])] = true
 	}
+	used[text(object(c["dns"])["tag"])] = true
 	namespace := ""
 	for _, char := range "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789~-" {
 		candidate := string(char) + "double_"
@@ -349,8 +351,19 @@ func Compose(original Object, exit Exit) (Object, error) {
 		return nil, errors.New("no paid-proxy routes to transform")
 	}
 	additions = append(additions, Object{"tag": dnsTag, "protocol": "dns", "settings": Object{}})
-	routing["rules"] = list(append(append([]Object{{"type": "field", "ruleTag": allocate("happ_dns_"), "ip": []string{"240.1.1.1"},
-		"port": "53", "network": "tcp,udp", "outboundTag": dnsTag}}, internal...), rules...))
+	leading := []Object{}
+	if dnsClientTag != "" {
+		policyTag, gateway := allocate("dns_policy_in_"), allocate("dns_policy_")
+		object(c["dns"])["tag"] = policyTag
+		additions = append(additions, Object{"tag": gateway, "protocol": "loopback", "settings": Object{"inboundTag": dnsClientTag}})
+		// Never give DNS the actual app tag: DNS self-loop prevention would drop
+		// real queries from that inbound. Use a unique tag and reenter the full
+		// original policy, retaining earlier direct/block decisions as well.
+		leading = append(leading, Object{"type": "field", "inboundTag": []string{policyTag}, "outboundTag": gateway, "ruleTag": allocate("dns_policy_rule_")})
+	}
+	leading = append(leading, Object{"type": "field", "ruleTag": allocate("happ_dns_"), "ip": []string{"240.1.1.1"},
+		"port": "53", "network": "tcp,udp", "outboundTag": dnsTag})
+	routing["rules"] = list(append(append(leading, internal...), rules...))
 	c["outbounds"] = list(append(outbounds, additions...))
 	c["remarks"] = text(c["remarks"]) + " + " + exit.Description()
 	return c, nil

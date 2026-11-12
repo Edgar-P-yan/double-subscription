@@ -57,6 +57,9 @@ func testRoute(t *testing.T, config Object, domain, ip string, port string, netw
 	if len(networks) > 0 {
 		network = networks[0]
 	}
+	if len(networks) > 1 {
+		inbound = networks[1]
+	}
 	for depth := 0; depth < 20; depth++ {
 		selected := ""
 		for _, r := range rules {
@@ -427,6 +430,85 @@ func TestInvalidSOCKSExitRejected(t *testing.T) {
 		data, _ := json.Marshal(Object{"tag": "exit", "protocol": "socks", "settings": settings})
 		if _, err := ValidateExit(data); err == nil {
 			t.Fatal("accepted invalid SOCKS exit")
+		}
+	}
+}
+
+func TestInternalDNSReentersInboundScopedPaidPolicy(t *testing.T) {
+	source := clone(testConnection(true))
+	source["dns"] = Object{"servers": []any{"8.8.8.8", "1.1.1.1"}, "queryStrategy": "UseIP"}
+	rules, _ := objects(object(source["routing"])["rules"])
+	rules[len(rules)-1]["inboundTag"] = []any{"socks", "http"}
+	// DNS from the application must retain an earlier explicit bypass too.
+	object(source["routing"])["rules"] = append([]any{Object{"type": "field", "inboundTag": []any{"socks"}, "ip": []any{"8.8.8.8/32"}, "outboundTag": "direct"}}, list(rules)...)
+	before := clone(source)
+	result, err := Compose(source, testExit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnsTag := text(object(result["dns"])["tag"])
+	if dnsTag == "" {
+		t.Fatal("internal DNS has no route into the provider's inbound-scoped policy; it falls back to the first paid outbound")
+	}
+	if dnsTag == "socks" || dnsTag == "http" {
+		t.Fatal("DNS tag collides with an application inbound and triggers DNS self-loop prevention")
+	}
+	outbounds, _ := objects(result["outbounds"])
+	byTag := map[string]Object{}
+	for _, out := range outbounds {
+		byTag[text(out["tag"])] = out
+	}
+	generated, _ := objects(object(result["routing"])["rules"])
+	first := clone(generated[0])
+	tags, _ := stringsOf(first["inboundTag"])
+	if len(tags) != 1 || tags[0] != dnsTag {
+		t.Fatal("DNS policy must be routed before rules that may trigger DNS resolution")
+	}
+	gateway := byTag[text(first["outboundTag"])]
+	if text(gateway["protocol"]) != "loopback" || text(object(gateway["settings"])["inboundTag"]) != "socks" {
+		t.Fatal("internal DNS does not reenter the original application policy")
+	}
+	if got := testRoute(t, result, "", "8.8.8.8", "53", "udp", dnsTag); got != "direct" {
+		t.Fatalf("DNS bypass lost: %s", got)
+	}
+	if got := testRoute(t, result, "", "1.1.1.1", "53", "udp", dnsTag); got != "netherlands" {
+		t.Fatalf("DNS did not use the normal paid-chain policy: %s", got)
+	}
+	afterDNS := clone(object(result["dns"]))
+	delete(afterDNS, "tag")
+	if !reflect.DeepEqual(afterDNS, object(before["dns"])) || !reflect.DeepEqual(clone(source), before) {
+		t.Fatal("changed resolver settings or mutated source")
+	}
+}
+
+func TestExplicitDNSPolicyAndRestrictedInboundRulesArePreserved(t *testing.T) {
+	for _, change := range []func(Object){
+		func(c Object) { object(c["dns"])["tag"] = "provider-dns" },
+		func(c Object) { object(c["dns"])["script"] = "provider-script" },
+		func(c Object) {
+			object(c["dns"])["servers"] = []any{Object{"address": "8.8.8.8", "tag": "provider-resolver"}}
+		},
+		func(c Object) { r, _ := objects(object(c["routing"])["rules"]); r[len(r)-1]["port"] = "443" },
+		func(c Object) { r, _ := objects(object(c["routing"])["rules"]); r[len(r)-1]["network"] = "tcp" },
+		func(c Object) {
+			c["outbounds"] = append(c["outbounds"].([]any), Object{"tag": "provider-dns", "protocol": "dns", "settings": Object{}})
+			object(c["routing"])["rules"] = append([]any{Object{"type": "field", "inboundTag": []any{"socks"}, "port": "53", "outboundTag": "provider-dns"}}, object(c["routing"])["rules"].([]any)...)
+		},
+		func(c Object) {
+			c["outbounds"] = append(c["outbounds"].([]any), Object{"tag": "provider-dns", "protocol": "dns", "settings": Object{}})
+			object(c["routing"])["rules"] = append([]any{Object{"type": "field", "port": "53", "outboundTag": "provider-dns"}}, object(c["routing"])["rules"].([]any)...)
+		},
+	} {
+		source := clone(testConnection(true))
+		rules, _ := objects(object(source["routing"])["rules"])
+		rules[len(rules)-1]["inboundTag"] = []any{"socks"}
+		change(source)
+		result, err := Compose(source, testExit())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(clone(object(result["dns"])), object(source["dns"])) {
+			t.Fatal("overrode an explicit DNS policy or guessed from a restricted inbound rule")
 		}
 	}
 }
