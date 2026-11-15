@@ -45,6 +45,76 @@ authentication: subscription authorization is deliberately disabled. The public
 fetch safety controls below do not protect the configured exit credential from
 someone who knows a route and supplies a supported public subscription.
 
+### Versioned hop URLs and connection filters
+
+The `/v1/` format is an alternative to the existing URLs above; legacy URLs keep
+their existing behaviour. HOP1 is an upstream subscription and HOP2 is **one
+configured personal exit slug**, not a proxy URI, another subscription, or a list
+of hops. Available slugs are `netherlands`, `netherlands-socks` and
+`netherlands-timeweb-socks`, when their private exits are configured.
+
+```text
+https://double.freemerightnow.com/v1/HOP2/netherlands-socks/HOP1/https://provider.example/sub/token?format=xray&key=demo
+
+https://double.freemerightnow.com/v1/select=EU*/HOP2/netherlands-socks/HOP1/https://provider.example/sub/token?format=xray&key=demo
+
+https://double.freemerightnow.com/v1/select=EU*/HOP1/https://provider.example/sub/token?format=xray&key=demo/HOP2/netherlands-socks
+
+https://double.freemerightnow.com/v1/deselect=US*/HOP2/netherlands-socks/HOP1/https://provider.example/sub/token?format=xray&key=demo
+
+https://double.freemerightnow.com/v1/select=EU*/deselect=*West/HOP2/netherlands-socks/HOP1/https://provider.example/sub/token?format=xray&key=demo
+```
+
+The provider domains/tokens in these examples are placeholders. Syntax:
+
+```text
+/v1/[select=<pattern>/][deselect=<pattern>/]HOP2/<exit-slug>/HOP1/<subscription-url>
+/v1/[select=<pattern>/][deselect=<pattern>/]HOP1/<subscription-url>/HOP2/<exit-slug>
+```
+
+- Options are slash-separated segments **before the first hop marker**. `select`
+  and `deselect` are optional and may be combined in either order, each at most
+  once. Omit both to transform all entries. Unknown, repeated or empty options
+  are rejected.
+- Both case-sensitive `/HOP1/` and `/HOP2/` markers must occur exactly once, in
+  either order. Each payload ends at the next hop marker or the end of the raw
+  request target, **even after `?`**. No outer query parameters are parsed.
+- All literal `/HOP<number>/` sequences are reserved delimiters, including those
+  inside a provider path/query. Extra/unsupported hops are rejected for now.
+  Existing escaped sequences such as `%2FHOP2%2F` remain untouched source data.
+  Do not rewrite a signed provider URL to work around a delimiter collision.
+- The source retains its own `?`, `&`, `+` and `%XX` sequences without encoding
+  the whole URL. As in legacy routes, `https://` may be omitted. HTTPS/443,
+  certificate verification, SSRF protection and all fetch limits still apply.
+- Both filters match the original connection name: `remarks` for a full JSON entry,
+  or the decoded `#name` of a VLESS link. Matching is case-sensitive, over the
+  **whole name**, before the generated exit suffix is added.
+- `select` includes matching entries; `deselect` excludes matching entries.
+  When both are present, keep entries matching `select` but not `deselect`:
+  **exclusion wins**, independent of option order. For example,
+  `select=EU*/deselect=*West` keeps `EU East`, not `EU West` or `USA`.
+  A `deselect` pattern matching nothing leaves the included entries unchanged.
+- Only `*` is special: it matches zero or more characters, including `/`.
+  `select=EU` is exact; `select=EU*` is a prefix; `select=*EU*` is a substring.
+  `?`, brackets and regexp syntax are literal, not additional wildcards.
+- Percent-decode the pattern **once**; `+` stays `+`. Use `%20` for a space,
+  `%2F` for a slash in the pattern and `%23` for a literal `#`. A raw `#` starts
+  the outer URL fragment and is never sent to the server. Patterns are limited to
+  1024 UTF-8 bytes; invalid UTF-8 and control characters are rejected.
+- Keep source order and all matching entries, including duplicate names. A full
+  profile with multiple provider outbounds/balancers stays one entry: selection
+  does not filter its internal outbounds. If no entries remain after both filters,
+  return 422, never an empty subscription or an automatic fallback to unfiltered output.
+- The entire input is parsed and checked against input/count limits first;
+  malformed or unsupported URI entries still fail the response even if they
+  would not match. Only selected full JSON entries are composed; any conversion
+  failure among those entries fails the whole response.
+
+This adds selection and URL syntax only. Existing direct/block rules,
+YouTube/Telegram paid exits, second-hop routing and DNS adaptation are unchanged.
+It does not add arbitrary protocol/URI parsing or merge two subscription policies.
+Subscription URLs contain secrets; the new format does not make them public-safe.
+
 ### Routing
 
 - Originally proxied **YouTube and Telegram** traffic exits through the connection's
@@ -118,8 +188,9 @@ successful conversion of the actual subscription. Do not guess an HWID to test i
 - Plain/base64 VLESS URI lists: TCP/RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP;
   TLS/REALITY. Unknown URI settings fail rather than being silently removed.
 - Output is **always a JSON array**, including a one-entry subscription.
-- Any bad/unsupported entry fails the **whole response**; no nodes are skipped and
-  no partial subscription is published. Maximum 512 connections, 8 MiB upstream.
+- Without filters, every entry must convert; no nodes are silently skipped.
+  With explicit selection, the parsing/selected-entry atomicity rules above apply.
+  No partial conversion is published. Maximum 512 input connections, 8 MiB upstream.
 - Raw links with separate Happ routing metadata are rejected: export full Xray
   JSON so the existing provider rules are not silently lost. For full JSON,
   provider routing/geofile metadata is returned unchanged.

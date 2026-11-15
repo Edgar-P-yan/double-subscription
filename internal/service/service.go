@@ -52,34 +52,6 @@ func ReadConfig(r io.Reader) (Config, error) {
 	return c, nil
 }
 
-// ParseSource intentionally reads the raw request target, not URL.Path, Query,
-// ServeMux, or PathUnescape: embedded subscription escapes and queries must stay
-// byte-for-byte intact. Both /netherlands/https://host/path?x=1&y=2 and
-// /netherlands/host/path?x=1&y=2 work without encoding the whole URL.
-func ParseSource(requestURI string) (string, *url.URL, error) {
-	if len(requestURI) > 16384 || !strings.HasPrefix(requestURI, "/") {
-		return "", nil, errors.New("invalid subscription route")
-	}
-	node, raw, ok := strings.Cut(strings.TrimPrefix(requestURI, "/"), "/")
-	if !ok || !validNode(node) || raw == "" {
-		return "", nil, errors.New("unknown exit node or missing subscription URL")
-	}
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
-		u.Fragment != "" || u.Opaque != "" || (u.Port() != "" && u.Port() != "443") ||
-		strings.ContainsAny(u.Host, "\\%") || strings.ContainsAny(raw, "\r\n\t ") || u.Path == "" || u.Path == "/" {
-		return "", nil, errors.New("expected an HTTPS subscription URL without userinfo or fragment")
-	}
-	u.Host = strings.ToLower(u.Host)
-	if u.Port() == "443" {
-		u.Host = u.Hostname()
-	}
-	return node, u, nil
-}
-
 type sourceFetcher interface {
 	Fetch(context.Context, *url.URL, http.Header) (fetched, error)
 }
@@ -199,17 +171,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, 429, "refresh rate exceeded; try again shortly")
 		return
 	}
-	node, source, err := ParseSource(r.RequestURI)
+	route, err := parseRoute(r.RequestURI)
 	if err != nil {
 		h.fail(w, 404, "not found")
 		return
 	}
-	exit, enabled := h.exits[node]
+	exit, enabled := h.exits[route.node]
 	if !enabled {
 		h.fail(w, 404, "not found")
 		return
 	}
-	if !allowedURL(source) {
+	if !allowedURL(route.source) {
 		h.fail(w, 502, "could not fetch the upstream subscription")
 		return
 	}
@@ -220,7 +192,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, 503, "converter busy; retry shortly")
 		return
 	}
-	upstream, err := h.fetch.Fetch(r.Context(), source, r.Header)
+	upstream, err := h.fetch.Fetch(r.Context(), route.source, r.Header)
 	if err != nil {
 		h.fail(w, 502, "could not fetch the upstream subscription")
 		return
@@ -230,7 +202,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(key, v)
 		}
 	}
-	output, count, err := chain.Transform(upstream.Body, exit, upstream.Header.Get("Routing") != "" && upstream.Header.Get("Routing") != "happ://routing/off")
+	output, count, err := chain.TransformWithOptions(upstream.Body, exit,
+		upstream.Header.Get("Routing") != "" && upstream.Header.Get("Routing") != "happ://routing/off", route.options)
 	if err != nil {
 		// chain errors contain only static messages, never input or URLs.
 		h.fail(w, 422, err.Error())
@@ -242,7 +215,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Profile-Title", subscriptionTitle(upstream.Header.Get("Profile-Title"), exit))
-	w.Header().Set("Content-Disposition", "attachment; filename=double-"+node+".json")
+	w.Header().Set("Content-Disposition", "attachment; filename=double-"+route.node+".json")
 	w.Header().Set("X-Double-Connections", jsonNumber(count))
 	h.success.Add(1)
 	h.lastCount.Store(uint64(count))

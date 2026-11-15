@@ -112,6 +112,14 @@ services or restore old whole-host snapshots. Retain recovery material privately
   the already-authorized device. A generic curl cannot prove full compatibility.
 - Other 422: unsupported/ambiguous source data; no partial output is returned.
   Use an authorized full Xray JSON export or add a tested parser for the format.
+- `/v1/select=.../HOP2/<exit>/HOP1/<source>` filters original connection names.
+  Optional `deselect=...` excludes matching names and can be combined with
+  `select` in either order; exclusion wins. No remaining entries returns 422,
+  without falling back to all nodes. Both hop orders work; options
+  precede the first marker. Read the original request target without URI rewrites:
+  in HOP1-first form the HOP2 marker may be inside the outer query string.
+  Literal `/HOP<number>/` strings in source URLs are reserved. No new credentials
+  or service flags are required: HOP2 uses the existing configured exit slugs.
 - 502: origin fetch failed/refused. Check provider access and public DNS from the
   converter host. Transport diagnostics are deliberately suppressed in public errors.
 - 429/503: wait, then refresh again. No per-device response cache exists.

@@ -226,6 +226,16 @@ func parseVLESS(uri string) (Object, error) {
 
 // Transform is atomic: an error on any entry returns no output.
 func Transform(data []byte, exit Exit, hasRoutingHeader bool) ([]byte, int, error) {
+	return TransformWithOptions(data, exit, hasRoutingHeader, TransformOptions{})
+}
+
+// TransformWithOptions parses the whole input, then composes only selected
+// entries in their original order. Any selected entry failure remains atomic.
+func TransformWithOptions(data []byte, exit Exit, hasRoutingHeader bool, options TransformOptions) ([]byte, int, error) {
+	match, err := options.matcher()
+	if err != nil {
+		return nil, 0, err
+	}
 	configs, fullJSON, err := Parse(data)
 	if err != nil {
 		return nil, 0, err
@@ -235,11 +245,17 @@ func Transform(data []byte, exit Exit, hasRoutingHeader bool) ([]byte, int, erro
 	}
 	result := make([]Object, 0, len(configs))
 	for _, c := range configs {
+		if match != nil && !match(text(c["remarks"])) {
+			continue
+		}
 		transformed, err := Compose(c, exit)
 		if err != nil {
 			return nil, 0, err
 		}
 		result = append(result, transformed)
+	}
+	if len(result) == 0 {
+		return nil, 0, errors.New("no connections remain after filtering")
 	}
 	output, err := json.Marshal(result)
 	if err != nil {
