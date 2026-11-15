@@ -96,6 +96,29 @@ For initial-install rollback: stop/disable `double`, disable this Nginx vhost an
 remove only the newly added `double` DNS record. Do not change master/Timeweb/VPN
 services or restore old whole-host snapshots. Retain recovery material privately.
 
+## Logging
+
+The sample configuration defaults to JSON logs on stdout (systemd journal). For
+rotating files, configure `logging.output=file`, an absolute `logging.file` under
+`/var/log/double/`, and the level/rotation/retention fields described in the main
+README. The updated unit supplies `LogsDirectory=double`, mode 0700; log files are
+0600. An existing installation may add a narrowly scoped systemd drop-in with:
+
+```ini
+[Service]
+LogsDirectory=double
+LogsDirectoryMode=0700
+StandardOutput=journal
+StandardError=journal
+```
+
+Back up the service JSON, previous release and any existing drop-in before making
+this change. Validate the new config with the new binary, daemon-reload and
+restart only `double`. A code rollback to an older binary that does not accept
+`logging` must also restore the previous config/drop-in. Do not relax the sandbox
+or enable raw Nginx access/error logs. Stdout retention belongs to journald, not
+the application's file rotator; do not change global journal retention silently.
+
 ## Troubleshooting
 
 - `/healthz` is loopback-only liveness, not a subscription/paid-path test. Nginx

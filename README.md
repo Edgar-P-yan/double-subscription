@@ -271,6 +271,64 @@ versioned releases, TLS renewal and rollback. `/healthz` is a **loopback-only**
 liveness response, blocked by public Nginx; it does not fetch or prove the paid
 subscription works. There is no public service information/home page.
 
+### Structured logging
+
+Configure `logging` in the private service JSON, then restart the process:
+
+```json
+{
+  "listen": "127.0.0.1:8090",
+  "logging": {
+    "output": "file",
+    "level": "debug",
+    "file": "/var/log/double/service.jsonl",
+    "max_size_mb": 10,
+    "max_backups": 5,
+    "max_age_days": 7
+  }
+}
+```
+
+- `output`: `stdout` (default) or `file`. Both emit one structured JSON event per
+  line, including timestamp and severity. For stdout, omit `file`.
+- `level`: `debug`, `info` (default), `warn` or `error`.
+- File rotation happens before a write would exceed `max_size_mb` (default 10,
+  range 1–1024). Whole records stay intact; oversized records are rejected.
+- `max_backups`: 1–100, default 5. Archives are `<file>.1` (newest) through
+  `<file>.N`; active file plus archives use at most `(N+1) * max_size_mb` for files
+  created within these limits. `max_age_days`: 0–3650, default 0 (no age pruning).
+  Expired archives and excess backups are pruned at startup and size rotation.
+- Existing logs are appended, not truncated on restart. Files are mode 0600.
+  Pre-create a private writable parent directory: the application does not create
+  parent directories. The supplied systemd unit uses `LogsDirectory=double`,
+  mode 0700, compatible with its `DynamicUser`/read-only filesystem sandbox.
+- Use a single process per file; do not also run external logrotate on that path.
+  Stdout is **not** rotated by the application: configure journald/container
+  retention instead. No machine-wide journal settings are changed by this project.
+- Invalid logging configuration or an inaccessible file fails startup. Runtime
+  write failures emit a one-time static warning to stderr, not the failed entry.
+
+Info logs record request completion; debug also records request start, upstream
+completion and successful transformation. Successful health/status checks are
+debug-only. Failures include the precise static conversion reason or safe
+upstream failure category, upstream HTTP status, processing stage and timings.
+For example, upstream HTTP 429 is distinguishable from local rate limiting and
+from a converter 422. Each request gets a new `X-Request-Id` response header,
+correlated across its events; supplied request IDs are not trusted.
+
+Logs include API version, configured exit slug, method, heuristic client family
+(`hiddify`, `happ`, etc.), HWID **presence only**, filter-presence flags, byte/count
+totals and durations. **They never include URLs/paths, subscription tokens,
+source/client IPs, raw User-Agent or other headers, HWIDs, connection names,
+filter patterns, request/response bodies, raw network errors or panic values.**
+Conversion reasons come only from the transformer's fixed, input-free errors.
+Keep log directories/backups private even with these restrictions.
+
+For file mode, follow `sudo tail -F /var/log/double/service.jsonl`. For stdout
+under systemd, use `sudo journalctl -u double -f -o cat`. Configuration is loaded
+at startup, not hot-reloaded. `-check` validates settings without opening a sink;
+`-transform` keeps stdout exclusively for the generated subscription.
+
 ### Bundled rule data
 
 Snapshot: 2026-11-11. YouTube: 178 explicit patterns from

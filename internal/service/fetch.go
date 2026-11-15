@@ -15,6 +15,17 @@ import (
 
 const MaxInput = 8 << 20
 
+// Only fixed codes and numeric HTTP statuses cross into logs, never the wrapped
+// URL/network error returned by net/http.
+type upstreamError struct {
+	code   string
+	status int
+}
+
+func (e *upstreamError) Error() string { return e.code }
+
+func upstreamFailure(code string) error { return &upstreamError{code: code} }
+
 var blockedNetworks = func() []netip.Prefix {
 	var result []netip.Prefix
 	for _, cidr := range strings.Fields("0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4 2001::/23 2001:db8::/32 2002::/16 3fff::/20") {
@@ -49,15 +60,15 @@ func guardedDialer(r resolver) func(context.Context, string, string) (net.Conn, 
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil || port != "443" {
-			return nil, errors.New("upstream address not allowed")
+			return nil, upstreamFailure("upstream_address_blocked")
 		}
 		ips, err := r.LookupNetIP(ctx, "ip", host)
 		if err != nil || len(ips) == 0 {
-			return nil, errors.New("upstream DNS failed")
+			return nil, upstreamFailure("upstream_dns_failed")
 		}
 		for _, ip := range ips {
 			if !publicIP(ip) {
-				return nil, errors.New("non-public upstream address blocked")
+				return nil, upstreamFailure("upstream_non_public_address")
 			}
 		}
 		dialer := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
@@ -67,7 +78,7 @@ func guardedDialer(r resolver) func(context.Context, string, string) (net.Conn, 
 				return conn, nil
 			}
 		}
-		return nil, errors.New("upstream connection failed")
+		return nil, upstreamFailure("upstream_connect_failed")
 	}
 }
 
@@ -94,7 +105,7 @@ func newFetcher() *fetcher {
 		Timeout: 20 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 4 || !allowedURL(req.URL) || !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
-				return errors.New("upstream redirect blocked")
+				return upstreamFailure("upstream_redirect_blocked")
 			}
 			return nil
 		},
@@ -120,11 +131,11 @@ var deviceHeaders = []string{
 
 func (f *fetcher) Fetch(ctx context.Context, u *url.URL, headers http.Header) (fetched, error) {
 	if !allowedURL(u) {
-		return fetched{}, errors.New("upstream address is not permitted")
+		return fetched{}, upstreamFailure("upstream_address_blocked")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return fetched{}, errors.New("invalid upstream request")
+		return fetched{}, upstreamFailure("upstream_request_invalid")
 	}
 	for _, key := range deviceHeaders {
 		if value := headers.Get(key); value != "" {
@@ -136,18 +147,33 @@ func (f *fetcher) Fetch(ctx context.Context, u *url.URL, headers http.Header) (f
 	req.Header.Set("Accept", "application/json, text/plain;q=0.9")
 	resp, err := f.client.Do(req)
 	if err != nil {
-		return fetched{}, errors.New("upstream request failed")
+		var detail *upstreamError
+		if errors.As(err, &detail) {
+			return fetched{}, detail
+		}
+		var networkError net.Error
+		var certificateError *tls.CertificateVerificationError
+		switch {
+		case errors.Is(ctx.Err(), context.Canceled):
+			return fetched{}, upstreamFailure("request_canceled")
+		case errors.As(err, &networkError) && networkError.Timeout():
+			return fetched{}, upstreamFailure("upstream_timeout")
+		case errors.As(err, &certificateError):
+			return fetched{}, upstreamFailure("upstream_tls_verification_failed")
+		default:
+			return fetched{}, upstreamFailure("upstream_request_failed")
+		}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fetched{}, errors.New("upstream refused the subscription request")
+		return fetched{}, &upstreamError{code: "upstream_http_status", status: resp.StatusCode}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxInput+1))
 	if err != nil {
-		return fetched{}, errors.New("upstream response could not be read")
+		return fetched{}, &upstreamError{code: "upstream_read_failed", status: resp.StatusCode}
 	}
 	if len(body) > MaxInput {
-		return fetched{}, errors.New("upstream subscription exceeds size limit")
+		return fetched{}, &upstreamError{code: "upstream_too_large", status: resp.StatusCode}
 	}
 	return fetched{Body: body, Header: resp.Header.Clone()}, nil
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,10 +18,12 @@ import (
 	"time"
 
 	"github.com/Edgar-P-yan/double-subscription/internal/chain"
+	"github.com/Edgar-P-yan/double-subscription/internal/logging"
 )
 
 type Config struct {
-	Listen string `json:"listen"`
+	Listen  string         `json:"listen"`
+	Logging logging.Config `json:"logging"`
 }
 
 func ReadConfig(r io.Reader) (Config, error) {
@@ -29,6 +32,7 @@ func ReadConfig(r io.Reader) (Config, error) {
 	// subscription authorization was explicitly removed by the operator.
 	var document struct {
 		Listen        string          `json:"listen"`
+		Logging       logging.Config  `json:"logging"`
 		LegacyHosts   json.RawMessage `json:"allowed_hosts"`
 		LegacySources json.RawMessage `json:"allowed_source_sha256"`
 	}
@@ -49,6 +53,10 @@ func ReadConfig(r io.Reader) (Config, error) {
 	if err != nil || (host != "127.0.0.1" && host != "::1") {
 		return c, errors.New("service must listen on loopback behind TLS")
 	}
+	c.Logging, err = document.Logging.Normalize()
+	if err != nil {
+		return c, err
+	}
 	return c, nil
 }
 
@@ -57,6 +65,7 @@ type sourceFetcher interface {
 }
 
 type Handler struct {
+	logger          *slog.Logger
 	exits           map[string]chain.Exit
 	fetch           sourceFetcher
 	slots           chan struct{}
@@ -70,7 +79,14 @@ type Handler struct {
 }
 
 func New(exits map[string]chain.Exit) *Handler {
-	return &Handler{exits: exits, fetch: newFetcher(), slots: make(chan struct{}, 4), tokens: 10, last: time.Now()}
+	return NewWithLogger(exits, nil)
+}
+
+func NewWithLogger(exits map[string]chain.Exit, logger *slog.Logger) *Handler {
+	if logger == nil {
+		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
+	}
+	return &Handler{logger: logger, exits: exits, fetch: newFetcher(), slots: make(chan struct{}, 4), tokens: 10, last: time.Now()}
 }
 
 func validNode(node string) bool {
@@ -124,6 +140,16 @@ var metadataHeaders = []string{
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	d := newRequestDiagnostic(r)
+	record := &responseStatus{ResponseWriter: w}
+	w = record
+	w.Header().Set("X-Request-Id", d.id)
+	fail := func(status int, code, reason string) {
+		d.code, d.reason = code, reason
+		h.fail(w, status, reason)
+	}
+	h.logger.DebugContext(r.Context(), "request_started", "request_id", d.id, "client", d.client, "hwid_present", d.hwid)
 	w.Header().Set("Cache-Control", "no-store, private")
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -131,18 +157,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow, noarchive")
 	defer func() {
 		if recover() != nil {
-			h.fail(w, 500, "internal conversion error")
+			// Never stringify a panic: it could contain a credential-bearing URL.
+			fail(500, "internal_error", "internal conversion error")
 		}
+		h.complete(r.Context(), d, record, started)
 	}()
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
-		h.fail(w, 405, "method not allowed")
+		fail(405, "method_not_allowed", "method not allowed")
 		return
 	}
 	if r.RequestURI == "/healthz" {
+		d.api = "health"
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
 		if host != "127.0.0.1" && host != "::1" {
-			h.fail(w, 404, "not found")
+			fail(404, "not_found", "not found")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -152,9 +181,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.RequestURI == "/internal/status" {
+		d.api = "status"
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
 		if host != "127.0.0.1" && host != "::1" {
-			h.fail(w, 404, "not found")
+			fail(404, "not_found", "not found")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -168,51 +198,72 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !h.allowRate() {
 		w.Header().Set("Retry-After", "5")
-		h.fail(w, 429, "refresh rate exceeded; try again shortly")
+		fail(429, "rate_limited", "refresh rate exceeded; try again shortly")
 		return
 	}
 	route, err := parseRoute(r.RequestURI)
 	if err != nil {
-		h.fail(w, 404, "not found")
+		fail(404, "invalid_route", "not found")
 		return
 	}
 	exit, enabled := h.exits[route.node]
 	if !enabled {
-		h.fail(w, 404, "not found")
+		fail(404, "exit_not_configured", "not found")
 		return
 	}
+	d.api = "legacy"
+	if strings.HasPrefix(r.RequestURI, "/v1/") {
+		d.api = "v1"
+	}
+	d.exit, d.selectFilter, d.deselectFilter = route.node, route.options.Select != "", route.options.Deselect != ""
 	if !allowedURL(route.source) {
-		h.fail(w, 502, "could not fetch the upstream subscription")
+		fail(502, "source_blocked", "could not fetch the upstream subscription")
 		return
 	}
 	select {
 	case h.slots <- struct{}{}:
 		defer func() { <-h.slots }()
 	default:
-		h.fail(w, 503, "converter busy; retry shortly")
+		fail(503, "converter_busy", "converter busy; retry shortly")
 		return
 	}
+	d.stage = "fetch"
+	fetchStarted := time.Now()
 	upstream, err := h.fetch.Fetch(r.Context(), route.source, r.Header)
+	d.fetchDuration = time.Since(fetchStarted)
 	if err != nil {
-		h.fail(w, 502, "could not fetch the upstream subscription")
+		code := "upstream_request_failed"
+		var detail *upstreamError
+		if errors.As(err, &detail) {
+			code, d.upstreamStatus = detail.code, detail.status
+		}
+		fail(502, code, "could not fetch the upstream subscription")
 		return
 	}
+	d.upstreamStatus = http.StatusOK
+	d.upstreamBytes, d.format = len(upstream.Body), inputFormat(upstream.Body)
+	d.routingHeader = upstream.Header.Get("Routing") != "" && upstream.Header.Get("Routing") != "happ://routing/off"
+	h.logger.DebugContext(r.Context(), "upstream_complete", d.attrs()...)
 	for _, key := range metadataHeaders {
 		if v := upstream.Header.Get(key); v != "" {
 			w.Header().Set(key, v)
 		}
 	}
-	output, count, err := chain.TransformWithOptions(upstream.Body, exit,
-		upstream.Header.Get("Routing") != "" && upstream.Header.Get("Routing") != "happ://routing/off", route.options)
+	d.stage = "transform"
+	transformStarted := time.Now()
+	output, count, err := chain.TransformWithOptions(upstream.Body, exit, d.routingHeader, route.options)
+	d.transformDuration = time.Since(transformStarted)
 	if err != nil {
 		// chain errors contain only static messages, never input or URLs.
-		h.fail(w, 422, err.Error())
+		fail(422, "conversion_failed", err.Error())
 		return
 	}
 	if len(output) > 48<<20 {
-		h.fail(w, 422, "transformed subscription exceeds size limit")
+		fail(422, "output_too_large", "transformed subscription exceeds size limit")
 		return
 	}
+	d.count, d.stage = count, "complete"
+	h.logger.DebugContext(r.Context(), "transform_complete", d.attrs()...)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Profile-Title", subscriptionTitle(upstream.Header.Get("Profile-Title"), exit))
 	w.Header().Set("Content-Disposition", "attachment; filename=double-"+route.node+".json")

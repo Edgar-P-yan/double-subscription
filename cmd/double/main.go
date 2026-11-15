@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,12 +14,20 @@ import (
 	"time"
 
 	"github.com/Edgar-P-yan/double-subscription/internal/chain"
+	"github.com/Edgar-P-yan/double-subscription/internal/logging"
 	"github.com/Edgar-P-yan/double-subscription/internal/service"
 )
 
 var version = "dev"
 
 func main() {
+	if err := run(); err != nil {
+		log.Print(err.Error())
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	configPath := flag.String("config", "/etc/double/service.json", "private service configuration")
 	exitPath := flag.String("exit", "/etc/double/netherlands.json", "private unchained Netherlands VLESS outbound")
 	socksPath := flag.String("exit-socks", "", "optional private Netherlands SOCKS outbound")
@@ -30,7 +39,7 @@ func main() {
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(version)
-		return
+		return nil
 	}
 	exits := make(map[string]chain.Exit)
 	for _, spec := range []struct {
@@ -46,64 +55,86 @@ func main() {
 		}
 		exitData, err := os.ReadFile(spec.path)
 		if err != nil {
-			log.Fatal("could not read private exit configuration")
+			return errors.New("could not read private exit configuration")
 		}
 		outbound, err := chain.ValidateExit(exitData)
 		if err != nil {
-			log.Fatal(err.Error())
+			return err
 		}
 		if outbound["protocol"] != spec.protocol {
-			log.Fatal("exit protocol does not match selected route")
+			return errors.New("exit protocol does not match selected route")
 		}
 		exits[spec.node] = chain.Exit{Outbound: outbound, Name: spec.name, TCPOnly: spec.tcpOnly}
 	}
 	if *transform {
 		exit, ok := exits[*node]
 		if !ok {
-			log.Fatal("offline exit is not configured")
+			return errors.New("offline exit is not configured")
 		}
 		data, err := io.ReadAll(io.LimitReader(os.Stdin, service.MaxInput+1))
 		if err != nil || len(data) > service.MaxInput {
-			log.Fatal("could not read input within size limit")
+			return errors.New("could not read input within size limit")
 		}
 		out, _, err := chain.Transform(data, exit, false)
 		if err != nil {
-			log.Fatal(err.Error())
+			return err
 		}
 		_, _ = os.Stdout.Write(append(out, '\n'))
-		return
+		return nil
 	}
 	f, err := os.Open(*configPath)
 	if err != nil {
-		log.Fatal("could not read private service configuration")
+		return errors.New("could not read private service configuration")
 	}
 	config, err := service.ReadConfig(f)
 	f.Close()
 	if err != nil {
-		log.Fatal(err.Error())
+		return err
 	}
 	if *check {
 		fmt.Println("configuration valid")
-		return
+		return nil
 	}
-	handler := service.New(exits)
+	logger, closer, err := logging.New(config.Logging, os.Stdout)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closer.Close() != nil {
+			log.Print("could not close structured log output")
+		}
+	}()
+	logger = logger.With("version", version)
+	handler := service.NewWithLogger(exits, logger)
 	server := &http.Server{Addr: config.Listen, Handler: handler,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second,
 		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
 		// The standard server logger may include sensitive request targets on
-		// protocol failures. Handler errors are static and never log requests.
+		// protocol failures. Use only our explicitly safe structured events.
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	stopped := make(chan struct{})
 	go func() {
 		<-ctx.Done()
+		logger.Info("shutdown_started")
 		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = server.Shutdown(shutdown)
+		if server.Shutdown(shutdown) != nil {
+			logger.Error("shutdown_timeout")
+			_ = server.Close()
+		}
+		close(stopped)
 	}()
-	log.Printf("double %s starting on loopback; request logging disabled", version)
+	logger.Info("service_starting", "listen", config.Listen, "log_output", config.Logging.Output)
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatal("HTTP listener failed")
+		logger.Error("listener_failed")
+		stop()
+		<-stopped
+		return errors.New("HTTP listener failed")
 	}
+	<-stopped
+	logger.Info("shutdown_complete")
+	return nil
 }

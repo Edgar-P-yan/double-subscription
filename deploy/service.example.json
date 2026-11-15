@@ -1,3 +1,7 @@
 {
-  "listen": "127.0.0.1:8090"
+  "listen": "127.0.0.1:8090",
+  "logging": {
+    "output": "stdout",
+    "level": "info"
+  }
 }
