@@ -87,7 +87,7 @@ The provider domains/tokens in these examples are placeholders. Syntax:
   the whole URL. As in legacy routes, `https://` may be omitted. HTTPS/443,
   certificate verification, SSRF protection and all fetch limits still apply.
 - Both filters match the original connection name: `remarks` for a full JSON entry,
-  or the decoded `#name` of a VLESS link. Matching is case-sensitive, over the
+  or the decoded `#name` of a supported proxy link. Matching is case-sensitive, over the
   **whole name**, before the generated exit suffix is added.
 - `select` includes matching entries; `deselect` excludes matching entries.
   When both are present, keep entries matching `select` but not `deselect`:
@@ -186,7 +186,13 @@ successful conversion of the actual subscription. Do not guess an HWID to test i
 
 - Full Xray JSON object or array, including multiple original outbounds/balancers.
 - Plain/base64 VLESS URI lists: TCP/RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP;
-  TLS/REALITY. Unknown URI settings fail rather than being silently removed.
+  TLS/REALITY. TLS `pcs` certificate SHA-256 pins (hex/OpenSSL colon format,
+  optionally comma-separated) and `vcn` certificate verification names are
+  preserved in Xray TLS settings. Malformed pins and repeated parameters fail.
+- Plain/base64 `hysteria2://` / `hy2://` URI lists, including mixed VLESS/Hysteria2
+  inputs: preserve authentication, endpoint, SNI, ALPN, verification flags and
+  certificate pins (`pcs` / `pinSHA256`). Unsupported obfuscation, port hopping or
+  other parameters fail rather than being silently removed.
 - Output is **always a JSON array**, including a one-entry subscription.
 - Without filters, every entry must convert; no nodes are silently skipped.
   With explicit selection, the parsing/selected-entry atomicity rules above apply.
@@ -199,6 +205,14 @@ successful conversion of the actual subscription. Do not guess an HWID to test i
 - Domain matching cannot recognize arbitrary third-party Telegram MTProxy servers
   outside Telegram's published networks/domains. Existing streams need reconnecting
   before a routing change applies.
+
+Output remains full **Xray JSON**, not native sing-box/Hiddify configuration.
+Removing an input-format error does not verify a client's import, routing or
+two-hop behaviour. Hiddify import preservation is not established by this change.
+Upstream entries explicitly requiring insecure TLS without a pin are retained
+as supplied; recent Xray cores may reject that removed setting. They are not
+silently dropped, assigned an invented certificate pin or rewritten to bypass
+verification differently.
 
 ## Security and privacy
 

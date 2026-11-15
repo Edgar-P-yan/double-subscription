@@ -23,7 +23,7 @@ func decodeBase64(s string) ([]byte, error) {
 	return nil, errors.New("invalid base64 subscription")
 }
 
-// Parse accepts full Xray JSON (one object or an array), or plain/base64 VLESS
+// Parse accepts full Xray JSON (one object or an array), or plain/base64 proxy
 // links. It never partially accepts a subscription or silently drops settings.
 func Parse(data []byte) ([]Object, bool, error) {
 	data = bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf}))
@@ -69,7 +69,13 @@ func Parse(data []byte) ([]Object, bool, error) {
 		if len(configs) >= MaxConnections {
 			return nil, false, errors.New("too many upstream connections")
 		}
-		c, err := parseVLESS(line)
+		var c Object
+		var err error
+		if strings.HasPrefix(line, "hysteria2://") || strings.HasPrefix(line, "hy2://") {
+			c, err = parseHysteria2(line)
+		} else {
+			c, err = parseVLESS(line)
+		}
 		if err != nil {
 			return nil, false, err
 		}
@@ -84,7 +90,7 @@ func Parse(data []byte) ([]Object, bool, error) {
 func parseVLESS(uri string) (Object, error) {
 	u, err := url.Parse(uri)
 	if err != nil || u.Scheme != "vless" || u.User == nil || u.User.Username() == "" || u.Hostname() == "" {
-		return nil, errors.New("unsupported link; full Xray JSON or VLESS links are required")
+		return nil, errors.New("unsupported link; full Xray JSON, VLESS or Hysteria2 links are required")
 	}
 	if _, ok := u.User.Password(); ok {
 		return nil, errors.New("unexpected VLESS password")
@@ -107,7 +113,7 @@ func parseVLESS(uri string) (Object, error) {
 		return nil, errors.New("invalid VLESS query")
 	}
 	known := map[string]bool{}
-	for _, key := range strings.Fields("encryption flow type security sni fp alpn pbk sid spx pqv allowInsecure insecure host path headerType serviceName authority mode packetEncoding") {
+	for _, key := range strings.Fields("encryption flow type security sni fp alpn pbk sid spx pqv allowInsecure insecure host path headerType serviceName authority mode packetEncoding pcs vcn") {
 		known[key] = true
 	}
 	for key, values := range q {
@@ -133,6 +139,9 @@ func parseVLESS(uri string) (Object, error) {
 		return nil, errors.New("unsupported VLESS transport; use full Xray JSON")
 	}
 	security := value("security", "none")
+	if security != "tls" && (q.Has("pcs") || q.Has("vcn")) {
+		return nil, errors.New("certificate pin parameters require TLS")
+	}
 	stream := Object{"network": network, "security": security}
 	switch security {
 	case "reality":
@@ -145,21 +154,9 @@ func parseVLESS(uri string) (Object, error) {
 		}
 		stream["realitySettings"] = reality
 	case "tls":
-		tls := Object{"serverName": value("sni", u.Hostname())}
-		if q.Get("fp") != "" {
-			tls["fingerprint"] = q.Get("fp")
-		}
-		if q.Get("alpn") != "" {
-			tls["alpn"] = strings.Split(q.Get("alpn"), ",")
-		}
-		for _, key := range []string{"allowInsecure", "insecure"} {
-			if v, ok := q[key]; ok {
-				parsed, e := strconv.ParseBool(v[0])
-				if e != nil {
-					return nil, errors.New("invalid TLS verification flag")
-				}
-				tls["allowInsecure"] = parsed
-			}
+		tls, err := uriTLS(q, u.Hostname())
+		if err != nil {
+			return nil, err
 		}
 		stream["tlsSettings"] = tls
 	case "none":
@@ -216,12 +213,16 @@ func parseVLESS(uri string) (Object, error) {
 	if remark == "" {
 		remark = "VLESS connection"
 	}
+	return uriConnection(remark, Object{"tag": "proxy", "protocol": "vless", "settings": settings, "streamSettings": stream}), nil
+}
+
+func uriConnection(remark string, outbound Object) Object {
 	return Object{"remarks": remark, "inbounds": []any{
 		Object{"tag": "socks", "listen": "127.0.0.1", "port": 10808, "protocol": "socks", "settings": Object{"auth": "noauth", "udp": true},
 			"sniffing": Object{"enabled": true, "destOverride": []string{"fakedns", "http", "tls", "quic"}, "routeOnly": true}},
 		Object{"tag": "http", "listen": "127.0.0.1", "port": 10809, "protocol": "http"}},
-		"outbounds": []any{Object{"tag": "proxy", "protocol": "vless", "settings": settings, "streamSettings": stream}},
-		"routing":   Object{"domainStrategy": "AsIs", "rules": []any{}}}, nil
+		"outbounds": []any{outbound},
+		"routing":   Object{"domainStrategy": "AsIs", "rules": []any{}}}
 }
 
 // Transform is atomic: an error on any entry returns no output.

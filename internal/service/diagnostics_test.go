@@ -73,7 +73,7 @@ func TestRequestDiagnosticsAndSecretExclusion(t *testing.T) {
 			if w.Header().Get("X-Request-Id") == "" || last["request_id"] == "SECRET-REQUEST-ID" {
 				t.Fatal("trusted an incoming request ID")
 			}
-			if tc.name == "conversion" && last["reason"] != "unsupported link; full Xray JSON or VLESS links are required" {
+			if tc.name == "conversion" && last["reason"] != "unsupported link; full Xray JSON, VLESS or Hysteria2 links are required" {
 				t.Fatal("specific safe conversion reason was lost")
 			}
 		})
