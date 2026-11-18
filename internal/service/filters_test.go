@@ -64,3 +64,56 @@ func TestCombinedFiltersOverHTTP(t *testing.T) {
 		})
 	}
 }
+
+func TestInboundPortOptionsOverHTTP(t *testing.T) {
+	for _, tc := range []struct {
+		options string
+		ports   map[string]float64
+	}{
+		{"socksinbound=21080/httpinbound=21081/", map[string]float64{"socks": 21080, "http": 21081}},
+		{"httpinbound=21081/socksinbound=21080/", map[string]float64{"socks": 21080, "http": 21081}},
+		{"select=*/deselect=none/socksinbound=21080/", map[string]float64{"socks": 21080, "http": 10809}},
+		{"", map[string]float64{"socks": 10808, "http": 10809}},
+	} {
+		t.Run(tc.options, func(t *testing.T) {
+			h := New(testExits())
+			h.fetch = fetchFunc(func(_ context.Context, u *url.URL, _ http.Header) (fetched, error) {
+				if u.String() != sourceURL {
+					t.Fatal("inbound options altered the source URL")
+				}
+				return fetched{Body: []byte(vless), Header: http.Header{}}, nil
+			})
+			srv := httptest.NewServer(h)
+			defer srv.Close()
+			for _, hops := range []string{
+				"HOP2/netherlands/HOP1/" + sourceURL,
+				"HOP1/" + sourceURL + "/HOP2/netherlands",
+			} {
+				resp, err := http.Get(srv.URL + "/v1/" + tc.options + hops)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var configs []chain.Object
+				err = json.NewDecoder(resp.Body).Decode(&configs)
+				resp.Body.Close()
+				if err != nil || resp.StatusCode != 200 || len(configs) != 1 {
+					t.Fatalf("status=%d err=%v", resp.StatusCode, err)
+				}
+				inbounds, ok := configs[0]["inbounds"].([]any)
+				if !ok {
+					t.Fatal("output has no inbounds")
+				}
+				got := map[string]any{}
+				for _, in := range inbounds {
+					inbound := in.(map[string]any)
+					got[inbound["protocol"].(string)] = inbound["port"]
+				}
+				for protocol, want := range tc.ports {
+					if got[protocol] != want {
+						t.Fatalf("%s port: got %v want %v", protocol, got[protocol], want)
+					}
+				}
+			}
+		})
+	}
+}

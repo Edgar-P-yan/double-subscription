@@ -253,6 +253,7 @@ func TransformWithOptions(data []byte, exit Exit, hasRoutingHeader bool, options
 		if err != nil {
 			return nil, 0, err
 		}
+		options.applyInboundPorts(transformed)
 		result = append(result, transformed)
 	}
 	if len(result) == 0 {

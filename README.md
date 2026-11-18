@@ -63,19 +63,21 @@ https://double.freemerightnow.com/v1/select=EU*/HOP1/https://provider.example/su
 https://double.freemerightnow.com/v1/deselect=US*/HOP2/netherlands-socks/HOP1/https://provider.example/sub/token?format=xray&key=demo
 
 https://double.freemerightnow.com/v1/select=EU*/deselect=*West/HOP2/netherlands-socks/HOP1/https://provider.example/sub/token?format=xray&key=demo
+
+https://double.freemerightnow.com/v1/socksinbound=21080/httpinbound=21081/HOP2/netherlands-socks/HOP1/https://provider.example/sub/token?format=xray&key=demo
 ```
 
 The provider domains/tokens in these examples are placeholders. Syntax:
 
 ```text
-/v1/[select=<pattern>/][deselect=<pattern>/]HOP2/<exit-slug>/HOP1/<subscription-url>
-/v1/[select=<pattern>/][deselect=<pattern>/]HOP1/<subscription-url>/HOP2/<exit-slug>
+/v1/[select=<pattern>/][deselect=<pattern>/][socksinbound=<port>/][httpinbound=<port>/]HOP2/<exit-slug>/HOP1/<subscription-url>
+/v1/[select=<pattern>/][deselect=<pattern>/][socksinbound=<port>/][httpinbound=<port>/]HOP1/<subscription-url>/HOP2/<exit-slug>
 ```
 
-- Options are slash-separated segments **before the first hop marker**. `select`
-  and `deselect` are optional and may be combined in either order, each at most
-  once. Omit both to transform all entries. Unknown, repeated or empty options
-  are rejected.
+- Options are slash-separated segments **before the first hop marker**. `select`,
+- `deselect`, `socksinbound` and `httpinbound` are optional and may be combined
+  in any order, each at most once. Omit all of them to transform all entries with
+  provider inbound ports. Unknown, repeated or empty options are rejected.
 - Both case-sensitive `/HOP1/` and `/HOP2/` markers must occur exactly once, in
   either order. Each payload ends at the next hop marker or the end of the raw
   request target, **even after `?`**. No outer query parameters are parsed.
@@ -109,6 +111,15 @@ The provider domains/tokens in these examples are placeholders. Syntax:
   malformed or unsupported URI entries still fail the response even if they
   would not match. Only selected full JSON entries are composed; any conversion
   failure among those entries fails the whole response.
+- `socksinbound=<port>` and `httpinbound=<port>` override the listen port of
+  every application inbound with protocol `socks`/`http` in the transformed
+  output, in every returned entry. The value must be plain decimal digits
+  1–65535, unescaped. Entries with **no matching inbound are left unchanged**;
+  the option never creates an inbound, and other inbound protocols, generated
+  internal loopback hops, listen addresses and routing are untouched. Omit an
+  option to keep the provider port. Both options may be combined with each other
+  and with `select`/`deselect` in any order. Clients must listen on the chosen
+  ports after import; this only rewrites configuration values.
 
 This adds selection and URL syntax only. Existing direct/block rules,
 YouTube/Telegram paid exits, second-hop routing and DNS adaptation are unchanged.

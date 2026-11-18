@@ -72,6 +72,17 @@ func TestV1RejectsInvalidRoutesBeforeFetch(t *testing.T) {
 		"/v1/HOP2/netherlands/HOP1/https://provider.example/private#SECRET",
 		"/v1/select=%ZZ/HOP2/netherlands/HOP1/" + sourceURL,
 		"/v1/" + strings.Repeat("x", 16384),
+		"/v1/socksinbound=/HOP2/netherlands/HOP1/" + sourceURL,
+		"/v1/socksinbound=0/HOP2/netherlands/HOP1/" + sourceURL,
+		"/v1/socksinbound=65536/HOP2/netherlands/HOP1/" + sourceURL,
+		"/v1/httpinbound=-1/HOP2/netherlands/HOP1/" + sourceURL,
+		"/v1/httpinbound=10808x/HOP2/netherlands/HOP1/" + sourceURL,
+		"/v1/httpinbound=%31%30%38%30%38/HOP2/netherlands/HOP1/" + sourceURL,
+		"/v1/socksinbound=99999999999999999999/HOP2/netherlands/HOP1/" + sourceURL,
+		"/v1/socksinbound=21080/HOP2/netherlands/socksinbound=21081/HOP1/" + sourceURL,
+		"/v1/socksinbound=+21080/HOP2/netherlands/HOP1/" + sourceURL,
+		"/v1/socksinbound=21080/socksinbound=21081/HOP2/netherlands/HOP1/" + sourceURL,
+		"/v1/HOP2/netherlands/socksinbound=21080/HOP1/" + sourceURL,
 	}
 	for _, path := range paths {
 		t.Run(path, func(t *testing.T) {

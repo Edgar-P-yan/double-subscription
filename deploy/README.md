@@ -137,7 +137,9 @@ the application's file rotator; do not change global journal retention silently.
   Use an authorized full Xray JSON export or add a tested parser for the format.
 - `/v1/select=.../HOP2/<exit>/HOP1/<source>` filters original connection names.
   Optional `deselect=...` excludes matching names and can be combined with
-  `select` in either order; exclusion wins. No remaining entries returns 422,
+  `select` in either order; exclusion wins. `socksinbound=<port>` and
+  `httpinbound=<port>` override transformed socks/http application inbound
+  listen ports; no matching inbound means no change. No remaining entries returns 422,
   without falling back to all nodes. Both hop orders work; options
   precede the first marker. Read the original request target without URI rewrites:
   in HOP1-first form the HOP2 marker may be inside the outer query string.

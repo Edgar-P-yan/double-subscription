@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/Edgar-P-yan/double-subscription/internal/chain"
@@ -55,7 +56,27 @@ func parseV1Route(raw string) (subscriptionRoute, error) {
 		seen := map[string]bool{}
 		for _, option := range strings.Split(strings.TrimPrefix(prefix, "/"), "/") {
 			key, value, ok := strings.Cut(option, "=")
-			if !ok || (key != "select" && key != "deselect") || seen[key] || value == "" {
+			if !ok || seen[key] || value == "" {
+				return route, invalid
+			}
+			switch key {
+			case "select", "deselect":
+			case "socksinbound", "httpinbound":
+				if strings.TrimLeft(value, "0123456789") != "" {
+					return route, invalid
+				}
+				port, err := strconv.Atoi(value)
+				if err != nil || port < 1 || port > 65535 {
+					return route, invalid
+				}
+				if key == "socksinbound" {
+					route.options.SocksInboundPort = port
+				} else {
+					route.options.HTTPInboundPort = port
+				}
+				seen[key] = true
+				continue
+			default:
 				return route, invalid
 			}
 			seen[key] = true

@@ -19,9 +19,19 @@ type TransformOptions struct {
 	// Deselect excludes matching names using the same syntax as Select.
 	// When both are set, keep Select matches except those matching Deselect.
 	Deselect string
+	// SocksInboundPort and HTTPInboundPort override the listen port of every
+	// socks/http application inbound in a transformed entry. Zero leaves the
+	// provider ports untouched; entries without a matching inbound are unchanged.
+	SocksInboundPort int
+	HTTPInboundPort  int
 }
 
 func (o TransformOptions) Validate() error {
+	for _, port := range []int{o.SocksInboundPort, o.HTTPInboundPort} {
+		if port < 0 || port > 65535 {
+			return errors.New("invalid inbound port override")
+		}
+	}
 	for _, pattern := range []string{o.Select, o.Deselect} {
 		if len(pattern) > MaxSelectBytes || !utf8.ValidString(pattern) {
 			return errors.New("invalid connection selection")
@@ -71,4 +81,29 @@ func nameMatcher(pattern string) (func(string) bool, error) {
 		return nil, errors.New("invalid connection selection")
 	}
 	return match.MatchString, nil
+}
+
+// applyInboundPorts rewrites application inbound listen ports after Compose.
+// Generated internal loopback hops are not part of "inbounds" and stay intact.
+// No matching inbound means no change, per the option contract.
+func (o TransformOptions) applyInboundPorts(config Object) {
+	if o.SocksInboundPort == 0 && o.HTTPInboundPort == 0 {
+		return
+	}
+	inbounds, err := objects(config["inbounds"])
+	if err != nil {
+		return
+	}
+	for _, inbound := range inbounds {
+		switch text(inbound["protocol"]) {
+		case "socks":
+			if o.SocksInboundPort != 0 {
+				inbound["port"] = o.SocksInboundPort
+			}
+		case "http":
+			if o.HTTPInboundPort != 0 {
+				inbound["port"] = o.HTTPInboundPort
+			}
+		}
+	}
 }
