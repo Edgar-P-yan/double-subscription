@@ -75,7 +75,7 @@ The provider domains/tokens in these examples are placeholders. Syntax:
 ```
 
 - Options are slash-separated segments **before the first hop marker**. `select`,
-- `deselect`, `socksinbound` and `httpinbound` are optional and may be combined
+  `deselect`, `socksinbound` and `httpinbound` are optional and may be combined
   in any order, each at most once. Omit all of them to transform all entries with
   provider inbound ports. Unknown, repeated or empty options are rejected.
 - Both case-sensitive `/HOP1/` and `/HOP2/` markers must occur exactly once, in
@@ -121,7 +121,7 @@ The provider domains/tokens in these examples are placeholders. Syntax:
   and with `select`/`deselect` in any order. Clients must listen on the chosen
   ports after import; this only rewrites configuration values.
 
-This adds selection and URL syntax only. Existing direct/block rules,
+These options control connection selection and application inbound ports. Existing direct/block rules,
 YouTube/Telegram paid exits, second-hop routing and DNS adaptation are unchanged.
 It does not add arbitrary protocol/URI parsing or merge two subscription policies.
 Subscription URLs contain secrets; the new format does not make them public-safe.
