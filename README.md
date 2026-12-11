@@ -22,9 +22,10 @@ exit; other originally proxied traffic uses the chosen second exit. See
 
 - Go version from [go.mod](go.mod), or Docker for a container deployment.
 - An upstream HTTPS subscription in a supported Xray JSON or proxy-link format.
-- A second exit: either a configured VLESS or SOCKS outbound, or a full
-  `socks://` URL in a `/v1/` request. Use only credentials and subscriptions
-  you are authorized to use.
+- A second exit: a configured SOCKS outbound or a full `socks://` URL in a
+  `/v1/` request. Existing code also accepts a configured VLESS outbound, but
+  nested VLESS delivery depends on the paid relay and needs a real client test.
+  Use only credentials and subscriptions you are authorized to use.
 
 The service has **no built-in authentication**. A response contains working
 exit credentials. Anyone who can reach the converter and knows a valid route

@@ -15,8 +15,10 @@ Docker image, or expose it through a web server.
 The service file controls the listen address and structured logging. It does
 not identify a subscription provider: each incoming `HOP1` URL supplies its
 own HTTPS source. Any supported public subscription can be transformed. A
-configured exit can be a single unchained VLESS or SOCKS outbound from an
-authorized export. `exits.example.json` shows a placeholder SOCKS outbound.
+configured exit can be a single unchained SOCKS outbound from an authorized
+export. The existing validator also accepts VLESS outbound JSON, but a paid
+relay may not deliver a nested VLESS connection; verify real client traffic
+before relying on it. `exits.example.json` shows a placeholder SOCKS outbound.
 
 Each exit entry has a unique lowercase `slug`, a display `name`, and one of:
 
