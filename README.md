@@ -45,13 +45,6 @@ in any order, each at most once:
 | `httpinbound=<port>` | Set the port on existing HTTP inbounds. |
 | `append-title=<text>` | Append ` + <text>` to connection names and the subscription title; an empty value removes the suffix. |
 
-`select` and `deselect` use case-sensitive `*` wildcards; exclusion wins.
-Omitting `append-title` uses the default suffix. Encode spaces in option values
-as `%20`; `+` stays a plus. Append the subscription URL as-is, without encoding
-it as a whole. Literal `/HOP1/` and `/HOP2/` sequences in that URL conflict
-with the markers. See the [protocol reference](docs/PROTOCOL.md) for the full
-grammar and limits.
-
 For example:
 
 ```text
