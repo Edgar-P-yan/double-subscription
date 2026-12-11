@@ -66,19 +66,11 @@ umask 077
 
 The [deployment guide](deploy/README.md) covers hosting and exit configuration.
 
-## Deployment choices
+## Deploy
 
-| Environment | Setup |
-| --- | --- |
-| Personal machine or trusted LAN | Bind to loopback or a private interface; HTTP is sufficient if every link is trusted. |
-| Public host with an existing reverse proxy | Keep the Go listener private and forward the original request target without URI rewriting; disable request-target logging. |
-| Public host with no proxy | Put TLS and access control in front through your preferred ingress, or restrict network access to trusted clients. |
-| Container | Use the included Dockerfile, mount private config/exit files as read-only secrets, and publish only to the intended interface. |
-
-The included Nginx and systemd templates are examples, not runtime
-requirements. Choose your own host, domain, paid subscription, and exit
-provider. The [deployment guide](deploy/README.md) describes the configuration
-and operational checks.
+Use Docker or Linux with systemd. Both start on localhost; the
+[deployment guide](deploy/README.md) also covers direct HTTP on a trusted LAN
+and an optional reverse proxy.
 
 ## Build, tests, and diagnostics
 
