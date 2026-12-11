@@ -1,5 +1,6 @@
-// Package service exposes the transformer over an HTTPS reverse proxy. It does
-// not log request URLs, subscription contents, source addresses or device IDs.
+// Package service exposes the transformer over HTTP, usually behind a TLS
+// reverse proxy. It does not log request URLs, subscription contents, source
+// addresses or device IDs.
 package service
 
 import (
@@ -22,8 +23,9 @@ import (
 )
 
 type Config struct {
-	Listen  string         `json:"listen"`
-	Logging logging.Config `json:"logging"`
+	Listen            string         `json:"listen"`
+	AllowPublicListen bool           `json:"allow_public_listen"`
+	Logging           logging.Config `json:"logging"`
 }
 
 func ReadConfig(r io.Reader) (Config, error) {
@@ -31,10 +33,11 @@ func ReadConfig(r io.Reader) (Config, error) {
 	// Accept old allowlist fields only for upgrade compatibility. They are ignored:
 	// subscription authorization was explicitly removed by the operator.
 	var document struct {
-		Listen        string          `json:"listen"`
-		Logging       logging.Config  `json:"logging"`
-		LegacyHosts   json.RawMessage `json:"allowed_hosts"`
-		LegacySources json.RawMessage `json:"allowed_source_sha256"`
+		Listen            string          `json:"listen"`
+		AllowPublicListen bool            `json:"allow_public_listen"`
+		Logging           logging.Config  `json:"logging"`
+		LegacyHosts       json.RawMessage `json:"allowed_hosts"`
+		LegacySources     json.RawMessage `json:"allowed_source_sha256"`
 	}
 	d := json.NewDecoder(io.LimitReader(r, 65537))
 	d.DisallowUnknownFields()
@@ -46,12 +49,13 @@ func ReadConfig(r io.Reader) (Config, error) {
 		return c, errors.New("trailing service configuration")
 	}
 	c.Listen = document.Listen
+	c.AllowPublicListen = document.AllowPublicListen
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:8090"
 	}
 	host, _, err := net.SplitHostPort(c.Listen)
-	if err != nil || (host != "127.0.0.1" && host != "::1") {
-		return c, errors.New("service must listen on loopback behind TLS")
+	if err != nil || (!c.AllowPublicListen && host != "127.0.0.1" && host != "::1") {
+		return c, errors.New("non-loopback listen requires allow_public_listen")
 	}
 	c.Logging, err = document.Logging.Normalize()
 	if err != nil {
@@ -89,13 +93,9 @@ func NewWithLogger(exits map[string]chain.Exit, logger *slog.Logger) *Handler {
 	return &Handler{logger: logger, exits: exits, fetch: newFetcher(), slots: make(chan struct{}, 4), tokens: 10, last: time.Now()}
 }
 
-func validNode(node string) bool {
-	return node == "netherlands" || node == "netherlands-socks" || node == "netherlands-timeweb-socks"
-}
-
 // Encode Unicode titles consistently for Happ; never derive a fallback from the
 // source URL because it contains a bearer token.
-func subscriptionTitle(original string, exit chain.Exit) string {
+func subscriptionTitle(original string, exit chain.Exit, options chain.TransformOptions) string {
 	if strings.HasPrefix(original, "base64:") {
 		encoded := strings.TrimPrefix(original, "base64:")
 		for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
@@ -108,7 +108,7 @@ func subscriptionTitle(original string, exit chain.Exit) string {
 	if strings.TrimSpace(original) == "" {
 		original = "Subscription"
 	}
-	return "base64:" + base64.StdEncoding.EncodeToString([]byte(original+" + "+exit.Description()))
+	return "base64:" + base64.StdEncoding.EncodeToString([]byte(options.AppendToTitle(original, exit)))
 }
 
 func (h *Handler) allowRate() bool {
@@ -207,6 +207,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	exit, enabled := h.exits[route.node]
+	if route.inlineExit != nil {
+		exit, enabled = *route.inlineExit, true
+	}
 	if !enabled {
 		fail(404, "exit_not_configured", "not found")
 		return
@@ -265,7 +268,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	d.count, d.stage = count, "complete"
 	h.logger.DebugContext(r.Context(), "transform_complete", d.attrs()...)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Profile-Title", subscriptionTitle(upstream.Header.Get("Profile-Title"), exit))
+	w.Header().Set("Profile-Title", subscriptionTitle(upstream.Header.Get("Profile-Title"), exit, route.options))
 	w.Header().Set("Content-Disposition", "attachment; filename=double-"+route.node+".json")
 	w.Header().Set("X-Double-Connections", jsonNumber(count))
 	h.success.Add(1)

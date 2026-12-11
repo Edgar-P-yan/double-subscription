@@ -9,6 +9,7 @@ import (
 )
 
 const MaxSelectBytes = 1024
+const MaxAppendTitleBytes = 256
 
 // TransformOptions applies to original subscription entries, not the generated
 // exit suffix or individual outbounds inside a full Xray configuration.
@@ -19,6 +20,9 @@ type TransformOptions struct {
 	// Deselect excludes matching names using the same syntax as Select.
 	// When both are set, keep Select matches except those matching Deselect.
 	Deselect string
+	// AppendTitle replaces the default generated suffix when set. An empty
+	// value leaves the original connection and subscription names unchanged.
+	AppendTitle *string
 	// SocksInboundPort and HTTPInboundPort override the listen port of every
 	// socks/http application inbound in a transformed entry. Zero leaves the
 	// provider ports untouched; entries without a matching inbound are unchanged.
@@ -27,6 +31,16 @@ type TransformOptions struct {
 }
 
 func (o TransformOptions) Validate() error {
+	if o.AppendTitle != nil {
+		if len(*o.AppendTitle) > MaxAppendTitleBytes || !utf8.ValidString(*o.AppendTitle) {
+			return errors.New("invalid title suffix")
+		}
+		for _, char := range *o.AppendTitle {
+			if unicode.IsControl(char) {
+				return errors.New("invalid title suffix")
+			}
+		}
+	}
 	for _, port := range []int{o.SocksInboundPort, o.HTTPInboundPort} {
 		if port < 0 || port > 65535 {
 			return errors.New("invalid inbound port override")
@@ -43,6 +57,20 @@ func (o TransformOptions) Validate() error {
 		}
 	}
 	return nil
+}
+
+func (o TransformOptions) titleSuffix(exit Exit) string {
+	if o.AppendTitle != nil {
+		return *o.AppendTitle
+	}
+	return exit.Description()
+}
+
+func (o TransformOptions) AppendToTitle(original string, exit Exit) string {
+	if suffix := o.titleSuffix(exit); suffix != "" {
+		return original + " + " + suffix
+	}
+	return original
 }
 
 // matcher returns an order-independent keep predicate. Exclusion wins.

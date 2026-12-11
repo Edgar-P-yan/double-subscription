@@ -38,7 +38,7 @@ func TestRawURLRoundTrip(t *testing.T) {
 			t.Fatalf("raw URL changed: %v", err)
 		}
 	}
-	for _, raw := range []string{"/latvia/" + sourceURL, "/netherlands/http://provider.example/path", "/netherlands/https://user:PRIVATE@provider.example/path", "/netherlands/https://provider.example:8443/path", "/netherlands/https://provider.example/path#PRIVATE", "/netherlands/%68ttps%3A%2F%2Fprovider.example/path", "/netherlands/https://provider.example/"} {
+	for _, raw := range []string{"/LATVIA/" + sourceURL, "/netherlands/http://provider.example/path", "/netherlands/https://user:PRIVATE@provider.example/path", "/netherlands/https://provider.example:8443/path", "/netherlands/https://provider.example/path#PRIVATE", "/netherlands/%68ttps%3A%2F%2Fprovider.example/path", "/netherlands/https://provider.example/"} {
 		if _, _, err := ParseSource(raw); err == nil {
 			t.Fatalf("accepted invalid route %q", raw)
 		}
@@ -256,6 +256,10 @@ func TestReadConfig(t *testing.T) {
 		if err != nil || got.Listen != "127.0.0.1:8090" {
 			t.Fatal("configuration still requires subscription authorization")
 		}
+	}
+	public, err := ReadConfig(strings.NewReader(`{"listen":"0.0.0.0:8090","allow_public_listen":true}`))
+	if err != nil || !public.AllowPublicListen || public.Listen != "0.0.0.0:8090" {
+		t.Fatal("explicit non-loopback listener was rejected")
 	}
 }
 

@@ -1,0 +1,21 @@
+{
+  "exits": [
+    {
+      "slug": "home-socks",
+      "name": "Home SOCKS",
+      "outbound": {
+        "tag": "second-hop",
+        "protocol": "socks",
+        "settings": {
+          "servers": [
+            {
+              "address": "203.0.113.10",
+              "port": 1080,
+              "users": [{"user": "replace-me", "pass": "replace-me"}]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

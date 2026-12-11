@@ -1,0 +1,6 @@
+.git
+bin
+private
+*.env
+coverage.out
+docs/HANDOFF.md

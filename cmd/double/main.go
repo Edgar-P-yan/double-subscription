@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,8 +11,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
+	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Edgar-P-yan/double-subscription/internal/chain"
 	"github.com/Edgar-P-yan/double-subscription/internal/logging"
@@ -19,6 +24,86 @@ import (
 )
 
 var version = "dev"
+
+var exitSlug = regexp.MustCompile(`^[a-z][a-z0-9._-]{0,63}$`)
+
+type exitSpec struct {
+	Slug     string          `json:"slug"`
+	Name     string          `json:"name"`
+	File     string          `json:"file,omitempty"`
+	Outbound json.RawMessage `json:"outbound,omitempty"`
+}
+
+// readExitSpecs keeps paths and credentials out of errors and accepts no
+// unrecognized fields that could give an operator a false sense of protection.
+func readExitSpecs(path string) ([]exitSpec, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("could not read private exits manifest")
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() > 65536 {
+		return nil, errors.New("invalid exits manifest")
+	}
+	var document struct {
+		Exits []exitSpec `json:"exits"`
+	}
+	d := json.NewDecoder(io.LimitReader(f, 65537))
+	d.DisallowUnknownFields()
+	if d.Decode(&document) != nil {
+		return nil, errors.New("invalid exits manifest")
+	}
+	var extra any
+	if d.Decode(&extra) != io.EOF || document.Exits == nil || len(document.Exits) > 32 {
+		return nil, errors.New("invalid exits manifest")
+	}
+	seen := make(map[string]bool)
+	for _, spec := range document.Exits {
+		fromFile := spec.File != "" && strings.HasPrefix(spec.File, "/") && len(spec.Outbound) == 0
+		inline := spec.File == "" && len(spec.Outbound) > 0
+		if !exitSlug.MatchString(spec.Slug) || seen[spec.Slug] || !validExitName(spec.Name) || (!fromFile && !inline) {
+			return nil, errors.New("invalid exits manifest")
+		}
+		seen[spec.Slug] = true
+	}
+	return document.Exits, nil
+}
+
+func validExitName(name string) bool {
+	if name == "" || len(name) > 256 || !utf8.ValidString(name) || strings.TrimSpace(name) != name {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func loadExit(path, name string) (chain.Exit, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return chain.Exit{}, errors.New("could not read private exit configuration")
+	}
+	return loadExitData(data, name)
+}
+
+func loadExitData(data []byte, name string) (chain.Exit, error) {
+	outbound, err := chain.ValidateExit(data)
+	if err != nil {
+		return chain.Exit{}, err
+	}
+	return chain.Exit{Outbound: outbound, Name: name, TCPOnly: outbound["protocol"] == "socks"}, nil
+}
+
+func loadExitSpec(spec exitSpec) (chain.Exit, error) {
+	if spec.File != "" {
+		return loadExit(spec.File, spec.Name)
+	}
+	return loadExitData(spec.Outbound, spec.Name)
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -29,9 +114,10 @@ func main() {
 
 func run() error {
 	configPath := flag.String("config", "/etc/double/service.json", "private service configuration")
-	exitPath := flag.String("exit", "/etc/double/netherlands.json", "private unchained Netherlands VLESS outbound")
+	exitPath := flag.String("exit", "", "optional legacy Netherlands VLESS outbound")
 	socksPath := flag.String("exit-socks", "", "optional private Netherlands SOCKS outbound")
 	timewebPath := flag.String("exit-timeweb-socks", "", "optional private Timeweb SOCKS outbound")
+	exitsPath := flag.String("exits", "", "private manifest of named exit outbounds")
 	node := flag.String("node", "netherlands", "exit to use for offline -transform")
 	transform := flag.Bool("transform", false, "transform stdin to a JSON subscription on stdout, without network access")
 	check := flag.Bool("check", false, "validate configuration and exit without listening")
@@ -42,29 +128,40 @@ func run() error {
 		return nil
 	}
 	exits := make(map[string]chain.Exit)
+	if *exitsPath != "" {
+		specs, err := readExitSpecs(*exitsPath)
+		if err != nil {
+			return err
+		}
+		for _, spec := range specs {
+			exit, err := loadExitSpec(spec)
+			if err != nil {
+				return err
+			}
+			exits[spec.Slug] = exit
+		}
+	}
 	for _, spec := range []struct {
 		node, path, name, protocol string
-		tcpOnly                    bool
 	}{
-		{"netherlands", *exitPath, "Netherlands REALITY", "vless", false},
-		{"netherlands-socks", *socksPath, "Netherlands SOCKS (TCP)", "socks", true},
-		{"netherlands-timeweb-socks", *timewebPath, "Netherlands Timeweb SOCKS (TCP)", "socks", true},
+		{"netherlands", *exitPath, "Netherlands REALITY", "vless"},
+		{"netherlands-socks", *socksPath, "Netherlands SOCKS (TCP)", "socks"},
+		{"netherlands-timeweb-socks", *timewebPath, "Netherlands Timeweb SOCKS (TCP)", "socks"},
 	} {
 		if spec.path == "" {
 			continue
 		}
-		exitData, err := os.ReadFile(spec.path)
-		if err != nil {
-			return errors.New("could not read private exit configuration")
+		if _, exists := exits[spec.node]; exists {
+			return errors.New("duplicate exit slug")
 		}
-		outbound, err := chain.ValidateExit(exitData)
+		exit, err := loadExit(spec.path, spec.name)
 		if err != nil {
 			return err
 		}
-		if outbound["protocol"] != spec.protocol {
+		if exit.Outbound["protocol"] != spec.protocol {
 			return errors.New("exit protocol does not match selected route")
 		}
-		exits[spec.node] = chain.Exit{Outbound: outbound, Name: spec.name, TCPOnly: spec.tcpOnly}
+		exits[spec.node] = exit
 	}
 	if *transform {
 		exit, ok := exits[*node]

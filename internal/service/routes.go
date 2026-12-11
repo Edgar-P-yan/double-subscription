@@ -6,14 +6,17 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Edgar-P-yan/double-subscription/internal/chain"
 )
 
 type subscriptionRoute struct {
-	node    string
-	source  *url.URL
-	options chain.TransformOptions
+	node       string
+	inlineExit *chain.Exit
+	source     *url.URL
+	options    chain.TransformOptions
 }
 
 // All /HOP<number>/ tokens are reserved in v1, including unsupported future hops.
@@ -38,7 +41,7 @@ func parseRoute(raw string) (subscriptionRoute, error) {
 		return parseV1Route(strings.TrimPrefix(raw, "/v1"))
 	}
 	node, source, ok := strings.Cut(strings.TrimPrefix(raw, "/"), "/")
-	if !ok || !validNode(node) {
+	if !ok || !validExitSlug(node) {
 		return subscriptionRoute{}, errors.New("unknown exit node or missing subscription URL")
 	}
 	u, err := parseSubscriptionURL(source)
@@ -56,10 +59,18 @@ func parseV1Route(raw string) (subscriptionRoute, error) {
 		seen := map[string]bool{}
 		for _, option := range strings.Split(strings.TrimPrefix(prefix, "/"), "/") {
 			key, value, ok := strings.Cut(option, "=")
-			if !ok || seen[key] || value == "" {
+			if !ok || seen[key] || (value == "" && key != "append-title") {
 				return route, invalid
 			}
 			switch key {
+			case "append-title":
+				title, err := url.PathUnescape(value)
+				if err != nil {
+					return route, invalid
+				}
+				route.options.AppendTitle = &title
+				seen[key] = true
+				continue
 			case "select", "deselect":
 			case "socksinbound", "httpinbound":
 				if strings.TrimLeft(value, "0123456789") != "" {
@@ -126,10 +137,18 @@ func parseV1Route(raw string) (subscriptionRoute, error) {
 		if hop == "HOP1" {
 			source = value
 		} else {
-			if !validExitSlug(value) {
-				return route, invalid
+			if strings.HasPrefix(value, "socks://") {
+				exit, err := parseSocksExit(value)
+				if err != nil {
+					return route, invalid
+				}
+				route.node, route.inlineExit = "socks-url", &exit
+			} else {
+				if !validExitSlug(value) {
+					return route, invalid
+				}
+				route.node = value
 			}
-			route.node = value
 		}
 	}
 	if !seen["HOP1"] || !seen["HOP2"] {
@@ -140,15 +159,49 @@ func parseV1Route(raw string) (subscriptionRoute, error) {
 	return route, err
 }
 
+func parseSocksExit(raw string) (chain.Exit, error) {
+	invalid := errors.New("invalid SOCKS exit")
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "socks" || u.Opaque != "" || u.Hostname() == "" ||
+		u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
+		strings.ContainsAny(u.Host, "\\%") {
+		return chain.Exit{}, invalid
+	}
+	portText := u.Port()
+	if portText == "" || strings.TrimLeft(portText, "0123456789") != "" {
+		return chain.Exit{}, invalid
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return chain.Exit{}, invalid
+	}
+	server := chain.Object{"address": u.Hostname(), "port": port}
+	if u.User != nil {
+		user := u.User.Username()
+		password, hasPassword := u.User.Password()
+		if user == "" || !hasPassword || !utf8.ValidString(user) || !utf8.ValidString(password) {
+			return chain.Exit{}, invalid
+		}
+		for _, char := range user + password {
+			if unicode.IsControl(char) {
+				return chain.Exit{}, invalid
+			}
+		}
+		server["users"] = []any{chain.Object{"user": user, "pass": password}}
+	}
+	return chain.Exit{Outbound: chain.Object{"protocol": "socks", "settings": chain.Object{"servers": []any{server}}},
+		Name: "SOCKS", TCPOnly: true}, nil
+}
+
 func validExitSlug(slug string) bool {
 	if len(slug) == 0 || len(slug) > 64 {
 		return false
 	}
 	for i, char := range slug {
-		if (char >= 'a' && char <= 'z') || (char >= '0' && char <= '9') {
+		if char >= 'a' && char <= 'z' {
 			continue
 		}
-		if i > 0 && (char == '-' || char == '_') {
+		if i > 0 && ((char >= '0' && char <= '9') || char == '-' || char == '_' || char == '.') {
 			continue
 		}
 		return false

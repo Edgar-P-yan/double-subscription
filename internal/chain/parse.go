@@ -253,6 +253,9 @@ func TransformWithOptions(data []byte, exit Exit, hasRoutingHeader bool, options
 		if err != nil {
 			return nil, 0, err
 		}
+		if options.AppendTitle != nil {
+			transformed["remarks"] = options.AppendToTitle(text(c["remarks"]), exit)
+		}
 		options.applyInboundPorts(transformed)
 		result = append(result, transformed)
 	}
