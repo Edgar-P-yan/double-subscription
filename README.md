@@ -1,12 +1,9 @@
 # double-subscription
 
-Self-hosted Go service that combines a paid Xray subscription with a second
-exit. It fetches an upstream subscription and returns complete Xray JSON
-configurations for Happ or another client that imports Xray JSON. The service
-does **not** carry VPN traffic; the client connects through the original paid
-relay and then the chosen exit. You can host the converter on any machine that
-can reach the subscription provider. Go's standard library is its only build
-dependency.
+Go tool that combines a paid Xray subscription with a second exit. It returns
+complete Xray JSON for Happ or another client that imports Xray JSON. Run it
+once on an exported subscription, or host it to fetch and transform subscription
+URLs on refresh. VPN traffic runs through the client, not this tool.
 
 ```text
 client ──refresh──> double-subscription ──fetch──> paid subscription
@@ -20,136 +17,61 @@ exit; other originally proxied traffic uses the chosen second exit. See
 
 ## Before you start
 
-- Go version from [go.mod](go.mod), or Docker for a container deployment.
-- An upstream HTTPS subscription in a supported Xray JSON or proxy-link format.
-- A second exit: a configured SOCKS outbound or a full `socks://` URL in a
-  `/v1/` request. Existing code also accepts a configured VLESS outbound, but
-  nested VLESS delivery depends on the paid relay and needs a real client test.
-  Use only credentials and subscriptions you are authorized to use.
+- A VPN subscription URL, usually a paid VPN configuration URL such as
+  `https://vpnservice.com/...`.
+- A SOCKS second exit, supplied as a `socks://` URL or a configured Xray
+  outbound. Existing code also accepts VLESS exit JSON, but nested VLESS
+  delivery depends on the paid relay and needs a real client test.
+- Go from [go.mod](go.mod), or Docker if you plan to host the converter.
 
-The service has **no built-in authentication**. A response contains working
-exit credentials. Anyone who can reach the converter and knows a valid route
-can obtain a configured exit's credentials by supplying a supported public
-subscription. A `socks://user:password@...` HOP2 URL also places credentials
-in the request target. Keep the listener private, or add access control at
-your ingress before exposing it. Use HTTPS between clients and a public
-converter; plain HTTP is suitable only on localhost or a trusted network.
-Upstream fetching still requires HTTPS/443 in either deployment.
+## Subscription URL
 
-## Run locally
-
-Build and verify:
-
-```sh
-make check test build
-```
-
-Create private configuration files; do not commit real credentials. The
-service config controls the listener and safe structured logging:
-
-```sh
-mkdir -p private
-chmod 700 private
-cp deploy/service.example.json private/service.json
-```
-
-Set `listen` in `private/service.json` to an address appropriate for your
-deployment. The default example listens on loopback. A non-loopback address
-also requires `"allow_public_listen": true`; apply network access controls
-before enabling it. Create `private/exits.json` with one unchained Xray
-outbound per named exit. For
-example, replace all placeholder values in this private file:
-
-```json
-{
-  "exits": [
-    {
-      "slug": "my-exit",
-      "name": "My SOCKS",
-      "outbound": {
-        "protocol": "socks",
-        "settings": {
-          "servers": [{
-            "address": "proxy.example",
-            "port": 1080,
-            "users": [{"user": "replace-me", "pass": "replace-me"}]
-          }]
-        }
-      }
-    }
-  ]
-}
-```
-
-An exit can instead use an absolute `"file"` path to a separate outbound
-JSON object. The manifest supports multiple exits with distinct slugs.
-See the [deployment guide](deploy/README.md) for container and systemd
-examples. Validate and start:
-
-```sh
-./bin/double -check -config private/service.json -exits private/exits.json
-./bin/double -config private/service.json -exits private/exits.json
-```
-
-`/healthz` is a liveness check; it does not fetch a subscription or prove that
-a client can use the generated chain. Stop the foreground server with Ctrl-C.
-You can also run the service through systemd or Docker; the
-[deployment guide](deploy/README.md) covers both and explains how to use it
-without a reverse proxy. Nginx is one optional ingress. Any reverse proxy
-must preserve the original request target and avoid logging bearer URLs.
-
-### Create a subscription URL
-
-For a configured exit whose manifest slug is `my-exit`:
+The `/v1/` format accepts either hop order:
 
 ```text
-http://127.0.0.1:8090/v1/HOP2/my-exit/HOP1/https://provider.example/sub/token?format=xray
+/v1/[options/]HOP2/<exit>/HOP1/<subscription-url>
+/v1/[options/]HOP1/<subscription-url>/HOP2/<exit>
 ```
 
-For a direct SOCKS second hop, no configured exit is needed for HOP2:
+`HOP1` is the VPN subscription URL. `HOP2` is a configured exit slug or a full
+`socks://[user:password@]host:port` URL. Options go before the first hop marker,
+in any order, each at most once:
+
+| Option | Effect |
+| --- | --- |
+| `select=<pattern>` | Include connections whose original names match. |
+| `deselect=<pattern>` | Exclude connections whose original names match. |
+| `socksinbound=<port>` | Set the port on existing SOCKS inbounds. |
+| `httpinbound=<port>` | Set the port on existing HTTP inbounds. |
+| `append-title=<text>` | Append ` + <text>` to connection names and the subscription title; an empty value removes the suffix. |
+
+`select` and `deselect` use case-sensitive `*` wildcards; exclusion wins.
+Omitting `append-title` uses the default suffix. Encode spaces in option values
+as `%20`; `+` stays a plus. Append the subscription URL as-is, without encoding
+it as a whole. Literal `/HOP1/` and `/HOP2/` sequences in that URL conflict
+with the markers. See the [protocol reference](docs/PROTOCOL.md) for the full
+grammar and limits.
+
+For example:
 
 ```text
-http://127.0.0.1:8090/v1/HOP2/socks://user:pass@proxy.example:1080/HOP1/https://provider.example/sub/token
+http://127.0.0.1:8090/v1/select=EU*/append-title=via%20my%20exit/HOP2/socks://user:pass@proxy.example:1080/HOP1/https://vpnservice.com/subscription
 ```
 
-A service used only with direct SOCKS URLs may omit `-exits` entirely.
+## One-time JSON generation
 
-To select names and set the suffix on connection names and the subscription
-title:
-
-```text
-http://127.0.0.1:8090/v1/select=EU*/append-title=via%20my%20exit/HOP2/my-exit/HOP1/https://provider.example/sub/token
-```
-
-`append-title=` with an empty value removes the added suffix; omitting the
-option uses the built-in suffix. A nonempty suffix is added as ` + <suffix>`.
-`+` in the option is a literal plus, so encode a space as `%20`. Append the
-original subscription URL as-is; do not encode the entire URL. If its path
-or query contains a literal `/HOP1/` or `/HOP2/`, those
-sequences conflict with the route markers. Details and all options are in the
-[protocol reference](docs/PROTOCOL.md).
-
-Import the converter URL once into the client and refresh normally. If the
-provider binds a subscription to a device, the client must send its authorized
-device headers. This service forwards those headers unchanged; it does not
-create a device identity. A successful response is an Xray JSON array, even
-when it contains one connection.
-
-### Offline conversion
-
-Use a local synthetic or authorized export to test transformation without
-network access or a running server:
+Copy [the exit example](deploy/exits.example.json) to `private/exits.json`,
+replace its placeholders, and put your subscription export in
+`private/input.json`. Then generate JSON without hosting:
 
 ```sh
+make build
 umask 077
-./bin/double -transform -exits private/exits.json -node my-exit \
+./bin/double -transform -exits private/exits.json -node home-socks \
   < private/input.json > private/output.json
 ```
 
-The input, output, manifest, and outbound files can all contain secrets.
-Keep them in `private/` (ignored by Git). Validate resulting entries with the
-same Xray core version used by your client, then test actual client traffic:
-configuration validation alone cannot prove a two-hop path works.
+The [deployment guide](deploy/README.md) covers hosting and exit configuration.
 
 ## Deployment choices
 
@@ -164,30 +86,6 @@ The included Nginx and systemd templates are examples, not runtime
 requirements. Choose your own host, domain, paid subscription, and exit
 provider. The [deployment guide](deploy/README.md) describes the configuration
 and operational checks.
-
-## Security and privacy
-
-Subscription URLs often contain bearer tokens. Avoid putting them in shell
-history, screenshots, support tickets, access logs, or analytics. This service
-does not log request targets, source or client IPs, raw headers, device IDs,
-connection names, filter patterns, bodies, or transport errors. HTTP responses
-are `no-store`; there is no shared device cache. Reverse proxies and hosting
-platforms need their **own** log settings. Do not rely on an unlisted URL as
-access control.
-
-Upstream fetching accepts public HTTPS/443 only, validates DNS answers,
-rejects private and special addresses, dials the validated address, and blocks
-cross-origin redirects. TLS certificates are verified. It does not use proxy
-environment variables. Fetch timeouts, an 8 MiB input limit, a 512 connection
-limit, four concurrent fetches, and a global rate limit bound resource use.
-Legacy `allowed_hosts` and `allowed_source_sha256` config fields are accepted
-but ignored; remove them from old configs.
-
-Standard SOCKS5 is not encrypted between the paid relay and SOCKS exit,
-including its authentication. If that leg needs confidentiality, use an
-encrypted exit protocol. HTTPS to final websites still protects application
-content. A paid provider can also interfere with the nested exit protocol;
-verify a real client connection before relying on a given combination.
 
 ## Build, tests, and diagnostics
 
